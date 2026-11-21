@@ -695,17 +695,18 @@ void KernelDevice::_aio_stop()
     // Collect the job here.  This also keeps the kernel from writing into
     // bl after it is gone.
     for (auto& a : wakeup_ctx.running_aios) {
-      int e;
-      int tries = 0;
-      while ((e = aio_error(&a.aio)) == EINPROGRESS && tries++ < 10000) {
-	usleep(1000);
+      auto warn_at = ceph::mono_clock::now() + std::chrono::seconds(10);
+      while (aio_error(&a.aio) == EINPROGRESS) {
+        if (ceph::mono_clock::now() >= warn_at) {
+          derr << __func__ << " still waiting for wakeup read" << dendl;
+          warn_at += std::chrono::seconds(10);
+        }
+        usleep(1000);
       }
-      if (e == EINPROGRESS) {
-        derr << __func__ << " wakeup read still in progress after 10s"
-             << dendl;
-      } else if (e != EINVAL && e != -1) {
-        aio_return(&a.aio);
-      }
+      // aio_error() can also return the errno of the read itself, which
+      // may be EINVAL, so always reap the job.  If the worker already
+      // collected it, this fails with EINVAL and does nothing.
+      (void)aio_return(&a.aio);
     }
 #endif
 
