@@ -40,13 +40,26 @@
 #				background job starts the OSDs once the
 #				monitors have quorum.  Default: YES.
 # ceph_osd_quorum_timeout (int): Stop waiting after this many seconds and
-#				start the OSDs anyway; 0 waits forever.
-#				Default: 0.
-# ceph_osd_quorum_args (str):	Identity for the quorum probe.  Default:
-#				client.admin if its keyring is readable,
-#				else the first local OSD's own key.
+#				start the OSDs anyway; 0 waits forever, which
+#				can hold the OSDs back indefinitely when the
+#				probe itself cannot run.  Default: 300.
+# ceph_osd_quorum_args (str):	Identity for the quorum probe.  Default: the
+#				first readable of client.admin, the local
+#				monitor's key, client.bootstrap-osd, or a local
+#				OSD's own key.  With none of those the probe
+#				cannot run and the OSDs are started at once.
 # ceph_osd_aio_unsafe (bool):	Set vfs.aio.enable_unsafe=1 before starting.
 #				Default: YES.
+# ceph_osd_stop_timeout (int):	How long one OSD may take to exit before it is
+#				killed, in seconds; 0 waits forever.
+#				Default: 60.  At system shutdown this matters:
+#				rc.shutdown gives every local script together
+#				rcshutdown_timeout seconds (90 by default) and
+#				then SIGKILLs itself, so an OSD that hangs on
+#				exit would take the ceph_mon stop that has to
+#				follow it down with it.  Killing that one OSD
+#				costs it a clean mark-down; letting it hang
+#				costs every OSD on this host the same thing.
 #
 # service ceph_osd start	activate devices, start all OSDs (after quorum)
 # service ceph_osd start 12	osd.12 only, no quorum wait
@@ -69,9 +82,10 @@ load_rc_config "${name}"
 : ${ceph_osd_devices:=""}
 : ${ceph_osd_tmpfs:="YES"}
 : ${ceph_osd_wait_quorum:="YES"}
-: ${ceph_osd_quorum_timeout:="0"}
+: ${ceph_osd_quorum_timeout:="300"}
 : ${ceph_osd_quorum_args:=""}
 : ${ceph_osd_aio_unsafe:="YES"}
+: ${ceph_osd_stop_timeout:="60"}
 : ${ceph_osd_limits:="-n 1048576 -c unlimited"}
 
 ceph_type="osd"
@@ -80,6 +94,8 @@ ceph_bin="${CEPH_PREFIX}/bin/ceph-osd"
 . ${CEPH_PREFIX}/libexec/ceph/rc.ceph.subr
 
 start_precmd="ceph_osd_prestart"
+stop_cmd="ceph_osd_stop"
+stop_postcmd="ceph_osd_stop_postcmd"
 extra_commands="${extra_commands} activate"
 activate_cmd="ceph_osd_activate"
 ceph_osd_waitpidfile="${ceph_rundir}/${ceph_cluster}-osd-wait.pid"
@@ -292,6 +308,20 @@ ceph_osd_quorum_auth()
 		echo "--name client.admin --keyring ${_kr}"
 		return
 	fi
+	# A node that joined a cluster need not keep the admin keyring, and the
+	# OSD directories are tmpfs that only exist after activation, so neither
+	# is a given at boot.  A monitor on this host, or the bootstrap-osd key,
+	# will do: both may read the monitor state.
+	for _f in "${ceph_datadir}/mon/${ceph_cluster}"-*/keyring; do
+		[ -r "${_f}" ] || continue
+		echo "--name mon. --keyring ${_f}"
+		return
+	done
+	_kr="${ceph_datadir}/bootstrap-osd/${ceph_cluster}.keyring"
+	if [ -r "${_kr}" ]; then
+		echo "--name client.bootstrap-osd --keyring ${_kr}"
+		return
+	fi
 	for _f in "${ceph_datadir}/osd/${ceph_cluster}"-*/keyring; do
 		[ -r "${_f}" ] || continue
 		_d="${_f%/keyring}"
@@ -302,18 +332,43 @@ ceph_osd_quorum_auth()
 
 # A mon only answers quorum_status while it is part of a quorum.
 # $1 is the time to give the probe, in seconds (default 30).
+# True when the monitors have a quorum. $1 is how long to allow, 30s by
+# default. Why a probe failed is kept in ${ceph_osd_quorum_err} so that the
+# caller can say it once: a probe that fails silently is indistinguishable
+# from monitors that are not up yet, and that difference is the whole
+# question when the OSDs do not start.
+ceph_osd_quorum_err=""
+
 ceph_osd_have_quorum()
 {
-	local _n _t
+	local _n _t _err _out
 
 	_t="${1:-30}"
-	_n=$(timeout "${_t}" ${CEPH_BINDIR}/ceph --cluster "${ceph_cluster}" \
+	_err="${ceph_rundir}/${ceph_cluster}-osd-quorum.err"
+	# Stdin from /dev/null: under daemon(8) this runs without one, and the
+	# ceph CLI does sys.stdin.isatty() unconditionally, which raises
+	# AttributeError on None and makes every probe fail for a reason that
+	# looks exactly like "the monitors are not up yet".
+	_out=$(timeout "${_t}" ${CEPH_BINDIR}/ceph --cluster "${ceph_cluster}" \
 	    -c "${ceph_conf}" --connect-timeout $(( _t > 20 ? 20 : _t )) \
 	    $(ceph_osd_quorum_auth) \
-	    quorum_status --format json | jq -r '.quorum_names | length')
+	    quorum_status --format json < /dev/null 2> "${_err}")
+	if [ -z "${_out}" ]; then
+		ceph_osd_quorum_err=$(head -n 3 "${_err}" | tr '\n' ' ')
+		[ -n "${ceph_osd_quorum_err}" ] || \
+		    ceph_osd_quorum_err="no output and no error from ceph quorum_status"
+		rm -f "${_err}"
+		return 1
+	fi
+	rm -f "${_err}"
+	_n=$(echo "${_out}" | jq -r '.quorum_names | length')
 	case "${_n}" in
-	""|*[!0-9]*)	return 1 ;;
+	""|*[!0-9]*)
+		ceph_osd_quorum_err="could not read quorum_names from the monitor reply"
+		return 1
+		;;
 	esac
+	ceph_osd_quorum_err=""
 	[ "${_n}" -gt 0 ]
 }
 
@@ -323,6 +378,9 @@ ceph_osd_waitstart()
 	local _verb _t0 _waited _tries _log _rc
 
 	_verb="${1:-start}"
+	# daemon(8) leaves us without a stdin, and a Python CLI that looks at
+	# sys.stdin then dies on None. Give every command below an empty one.
+	exec < /dev/null
 	_t0=$(date +%s)
 	_tries=0
 	until ceph_osd_have_quorum; do
@@ -332,10 +390,13 @@ ceph_osd_waitstart()
 			warn "no monitor quorum after ${_waited}s, starting OSDs anyway"
 			break
 		fi
-		# Once a minute, so that syslog shows a start that is held up.
+		# Once a minute, so that syslog shows a start that is held up,
+		# with the reason: without it a broken probe looks exactly like
+		# monitors that have not come up yet.
 		[ $(( _tries % 6 )) -eq 0 ] && \
 		    echo "Waiting for monitor quorum (${_waited}s so far;" \
-			"ceph_osd_wait_quorum=NO does not wait)."
+			"ceph_osd_wait_quorum=NO does not wait)." \
+			"${ceph_osd_quorum_err:+Last probe: ${ceph_osd_quorum_err}}"
 		_tries=$(( _tries + 1 ))
 		sleep 10
 	done
@@ -392,6 +453,86 @@ ceph_osd_stop_waiter()
 	return 0
 }
 
+# Stop one OSD, within ceph_osd_stop_timeout.
+#
+# rc.subr's own stop sends SIGTERM and then waits for the supervisor without a
+# limit.  That is right for a single "service ceph_osd stop", but at system
+# shutdown the limit is rc.shutdown's: rcshutdown_timeout seconds for every
+# local script together, after which it SIGKILLs itself and the ceph_mon stop
+# that has to come after us never runs.  So bound the wait per OSD and
+# escalate, keeping the whole stop inside a budget we know.
+#
+# SIGTERM goes to daemon(8), which passes it to the Ceph daemon and does not
+# restart it; the Ceph daemon then tells the monitors it is going down, which
+# is the point of stopping the OSDs before the monitors in the first place.
+ceph_osd_stop()
+{
+	local _n _child
+
+	ceph_osd_stop_killed="no"
+	echo "Stopping ${ceph_tag}."
+	kill -TERM ${rc_pid} 2>/dev/null || return 0
+	_n=0
+	while kill -0 ${rc_pid} 2>/dev/null; do
+		if [ "${ceph_osd_stop_timeout}" -gt 0 ] && \
+		    [ "${_n}" -ge "${ceph_osd_stop_timeout}" ]; then
+			ceph_osd_stop_killed="yes"
+			warn "${ceph_tag} did not exit within ${_n}s, killing it;" \
+			    "the monitors will mark it down only after" \
+			    "osd_heartbeat_grace"
+			# daemon(8) dies with the signal, the Ceph process it
+			# supervises need not: it holds the devices, so take it too.
+			_child=$(check_pidfile "${ceph_childpidfile}" "${ceph_bin}")
+			kill -KILL ${rc_pid} 2>/dev/null
+			[ -z "${_child}" ] || kill -KILL ${_child} 2>/dev/null
+			return 1
+		fi
+		[ $(( _n % 10 )) -eq 9 ] && echo "${ceph_tag} is still" \
+		    "shutting down (${_n}s of ${ceph_osd_stop_timeout})."
+		sleep 1
+		_n=$(( _n + 1 ))
+	done
+	return 0
+}
+
+ceph_osd_stop_postcmd()
+{
+	ceph_stop_postcmd
+	# An OSD we had to kill did not write its log out in an orderly way.
+	# Put the marker back so that the next start moves that log aside as a
+	# crash log instead of appending to it: why it would not exit is in there.
+	[ "${ceph_osd_stop_killed}" = "yes" ] && : > "${ceph_runmarker}"
+	return 0
+}
+
+# Warn at start when rc.shutdown would not have the time to stop these OSDs in
+# an orderly way.  Said here, at boot, because at shutdown it is too late: the
+# watchdog SIGKILLs rc.shutdown and the ceph_mon stop simply never happens.
+ceph_osd_check_shutdown_budget()
+{
+	local _n _need _t
+
+	_t="${rcshutdown_timeout-90}"
+	case "${_t}" in
+	""|*[!0-9]*)	return 0 ;;
+	esac
+	set -- $(ceph_instances_configured)
+	_n=$#
+	[ "${_n}" -gt 0 ] || return 0
+	# The OSDs stop in parallel, so one OSD's worth of time -- and the
+	# monitors, the jails, nfsd and everything else that rc.shutdown still
+	# has to get through after us come out of the same budget, so leave
+	# them a minute of it.
+	_need=$(( ceph_osd_stop_timeout + 60 ))
+	[ "${_t}" -ge "${_need}" ] && return 0
+	warn "rcshutdown_timeout is ${_t}s, which is less than the ${_need}s" \
+	    "this host may need to stop its ${_n} OSDs and then its monitors;" \
+	    "an OSD that is still running when that runs out is killed beside" \
+	    "the monitors instead of before them." \
+	    "Set rcshutdown_timeout=\"${_need}\" in /etc/rc.conf," \
+	    "or lower ceph_osd_stop_timeout."
+}
+
 ceph_osd_main()
 {
 	local _p
@@ -404,6 +545,7 @@ ceph_osd_main()
 			return
 		fi
 		ceph_enabled || return 0
+		ceph_osd_check_shutdown_budget
 		# Re-priming a running OSD would pull its directory away.
 		if checkyesno ceph_osd_activate &&
 		    [ -z "$(ceph_instances_running)" ]; then
@@ -413,6 +555,12 @@ ceph_osd_main()
 			# The quorum probe needs jq. Waiting for it to appear would
 			# keep the OSDs from ever starting.
 			warn "jq not found in PATH, not waiting for monitor quorum"
+			ceph_dispatch "$1"
+		elif checkyesno ceph_osd_wait_quorum && [ -z "$(ceph_osd_quorum_auth)" ]; then
+			# No key to ask the monitors with, so the probe would fail
+			# for as long as we kept trying. The OSDs have their own
+			# keys and retry by themselves, so just start them.
+			warn "no keyring for the quorum probe, not waiting for monitor quorum"
 			ceph_dispatch "$1"
 		elif checkyesno ceph_osd_wait_quorum; then
 			# With quorum already there (a manual start) there is

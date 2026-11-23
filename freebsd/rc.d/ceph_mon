@@ -15,6 +15,13 @@
 #				${ceph_datadir}/mon/${ceph_cluster}-<id>
 # ceph_mon_flags (str):		Extra arguments for ceph-mon.
 # ceph_mon_limits (str):		limits(1) arguments.  Default: "-n 1048576".
+# ceph_mon_osd_stop_wait (int):	On "faststop", which is the verb rc.shutdown
+#				uses, wait at most this many seconds for the
+#				OSDs on this host to be gone before stopping
+#				the monitors; 0 does not wait.  Default: 60.
+#				An OSD that outlives the monitors cannot be
+#				marked down, and clients elsewhere then block
+#				on it until osd_heartbeat_grace runs out.
 #
 # service ceph_mon start		all instances
 # service ceph_mon start a	mon.a only
@@ -28,13 +35,51 @@ desc="Ceph cluster monitor daemon"
 
 load_rc_config "${name}"
 : ${CEPH_PREFIX:=/usr/local}
-: ${CEPH_PREFIX:=/usr/local}
 
 : ${ceph_mon_enable:="NO"}
+: ${ceph_mon_osd_stop_wait:="60"}
 
 ceph_type="mon"
 ceph_bin="${CEPH_PREFIX}/bin/ceph-mon"
 
 . ${CEPH_PREFIX}/libexec/ceph/rc.ceph.subr
 
-ceph_dispatch "$@"
+ceph_mon_main()
+{
+	ceph_verb_split "$1"
+	case "${ceph_verb_prefix}${ceph_verb_base}" in
+	faststop)
+		# rc.shutdown stops ceph_osd before us already: ceph_osd has
+		# REQUIRE: ceph_mon and rc.shutdown walks the rcorder(8) order
+		# backwards.  This is the second line of defence for when that
+		# order does not hold -- an OSD still finishing its own stop, or
+		# one started with "onestart" while ceph_osd_enable is NO, which
+		# rc.shutdown then skips.  Without it those OSDs lose the
+		# monitors they were about to report to.  Bounded, and never for
+		# a plain "stop" or "restart": a monitor restart must not sit
+		# and wait for OSDs that are meant to keep running.
+		if [ $# -lt 2 ] && [ "${ceph_mon_osd_stop_wait}" -gt 0 ]; then
+			ceph_wait_type_gone osd "${ceph_mon_osd_stop_wait}"
+		fi
+		ceph_dispatch "$@"
+		;;
+	stop)
+		# A hand-typed stop is outside the shutdown order entirely, and
+		# systemd's After= does not cover its equivalent either.  Say so
+		# rather than wait: the admin may well mean exactly this.
+		if [ $# -lt 2 ] && [ -n "$(ceph_pids_of_type osd)" ]; then
+			warn "OSDs are running on this host; stopping the" \
+			    "monitors first leaves them unable to report that" \
+			    "they are going down.  Stop them first with" \
+			    "\"service ceph_osd stop\", or reboot, which stops" \
+			    "them in the right order by itself."
+		fi
+		ceph_dispatch "$@"
+		;;
+	*)
+		ceph_dispatch "$@"
+		;;
+	esac
+}
+
+ceph_mon_main "$@"
