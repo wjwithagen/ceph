@@ -11,6 +11,7 @@
  * the Free Software Foundation.  See file COPYING.
  */
 
+#include "include/compat.h"
 #include "ThreadMonitor.h"
 
 #include <iomanip> // for std::setprecision()
@@ -230,7 +231,7 @@ bool ThreadMonitor::read_thread_stat(pid_t tid, long long& utime, long long& sti
 }
 
 bool ThreadMonitor::read_process_statm(long long& rss_pages) {
-  std::string statm_path = "/proc/self/statm";
+  std::string statm_path = PROCPREFIX "/proc/self/statm";
   std::ifstream statm_file(statm_path);
 
   if (!statm_file.is_open()) {
