@@ -1,17 +1,20 @@
 import argparse
 from textwrap import dedent
+from typing import List
 
-from ceph_volume_zfs.objectstore import Zfs
+from ceph_volume import terminal
+from ceph_volume.objectstore.zfs import Zfs
+from ceph_volume_zfs.util.disk import default_crush_device_class
 
 
 class Prepare(object):
 
     help = 'Prepare a device'
 
-    def __init__(self, argv):
+    def __init__(self, argv: List[str]) -> None:
         self.argv = argv
 
-    def main(self):
+    def main(self) -> None:
         sub_command_help = dedent("""
         Prepare a device to be used as a ZFS-backed Ceph OSD: creates a
         zpool on the device, a zvol inside it to serve as the raw
@@ -26,16 +29,8 @@ class Prepare(object):
         names, every command that would run) without touching
         anything or contacting a mon. Safe to run repeatedly.
 
-        --test: a ZFS-only run. Creates the real zpool and zvol on the
-        target device and tags them with the ceph:* properties, but
-        skips every step that needs a Ceph binary or a live mon
-        ("ceph osd new", the monmap, the keyring, "ceph-osd --mkfs").
-        Useful for exercising the ZFS side standalone. It writes real
-        data to the device but does NOT produce a usable OSD.
-
         Examples:
           ceph-volume zfs prepare --data /dev/ada0 -n
-          ceph-volume zfs prepare --data /dev/ada0 --test
           ceph-volume zfs prepare --data /dev/ada0 --osd-id 5 --osd-fsid <uuid>
         """)
         parser = argparse.ArgumentParser(
@@ -62,19 +57,8 @@ class Prepare(object):
             '-n', '--dry-run',
             action='store_true',
             default=False,
-            help='Print the plan and every command that would run -- nothing is executed, no mon contact.',
-        )
-        parser.add_argument(
-            '--test',
-            action='store_true',
-            default=False,
-            help=(
-                'ZFS-only run: creates the real zpool/zvol on --data '
-                'and tags them, but skips everything requiring Ceph '
-                'binaries or a mon ("ceph osd new", monmap, keyring, '
-                '"ceph-osd --mkfs"). Writes real data to the device, '
-                'but does NOT produce a usable OSD.'
-            ),
+            help=('Print the plan and every command that would run -- '
+                  'nothing is executed, no mon contact.'),
         )
         parser.add_argument(
             '--block.db',
@@ -136,24 +120,6 @@ class Prepare(object):
             ),
         )
         parser.add_argument(
-            '--zvol-props',
-            default=None,
-            help=(
-                'ZFS properties for the data zvol, given to "zfs create -o": '
-                'property=value, separated by spaces or commas, e.g. '
-                '"volblocksize=4K,logbias=throughput,compression=off,'
-                'primarycache=metadata". volblocksize can only be set now, '
-                'not afterwards.'
-            ),
-        )
-        parser.add_argument(
-            '--db-zvol-props',
-            default=None,
-            help=(
-                'The same, for the db and wal zvols (--block.db, --block.wal).'
-            ),
-        )
-        parser.add_argument(
             '--no-tmpfs',
             action='store_true',
             default=False,
@@ -162,7 +128,11 @@ class Prepare(object):
         parser.add_argument(
             '--crush-device-class',
             default=None,
-            help='Crush device class to assign to this OSD',
+            help=(
+                'Crush device class to assign to this OSD. Left out, it '
+                'is taken from the rotation rate of the disk the pool is '
+                'created on; pass an empty string to set none at all.'
+            ),
         )
         parser.add_argument(
             '--cluster-fsid',
@@ -177,6 +147,17 @@ class Prepare(object):
         )
         self.args = parser.parse_args(self.argv)
 
+        # `is None` and not falsy: an explicit empty string means "set
+        # no class", which is a different wish from not saying anything.
+        if self.args.crush_device_class is None:
+            device_class = default_crush_device_class(self.args.data)
+            if device_class:
+                # Said out loud: it ends up in the crush map, so it is
+                # not something to discover later from `ceph osd tree`.
+                terminal.info(
+                    'crush device class "{}", from the rotation rate of '
+                    '{}'.format(device_class, self.args.data))
+                self.args.crush_device_class = device_class
+
         objectstore = Zfs(args=self.args)
         objectstore.safe_prepare()
-

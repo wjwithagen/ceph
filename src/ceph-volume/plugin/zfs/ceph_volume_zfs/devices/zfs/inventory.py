@@ -1,6 +1,7 @@
 import argparse
 import json
 from textwrap import dedent
+from typing import List
 
 from ceph_volume_zfs.util.disk import Disks
 
@@ -9,10 +10,10 @@ class Inventory(object):
 
     help = 'Generate a list of available devices'
 
-    def __init__(self, argv):
+    def __init__(self, argv: List[str]) -> None:
         self.argv = argv
 
-    def format_report(self, inventory):
+    def format_report(self, inventory: Disks) -> None:
         if self.args.format == 'json':
             print(json.dumps(inventory.json_report()))
         elif self.args.format == 'json-pretty':
@@ -22,7 +23,7 @@ class Inventory(object):
         else:
             print(inventory.pretty_report())
 
-    def main(self):
+    def main(self) -> None:
         sub_command_help = dedent("""
         Generate an inventory of available devices
 
@@ -59,4 +60,3 @@ class Inventory(object):
             self.format_report(Disks(self.args.path))
         else:
             self.format_report(Disks())
-

@@ -1,20 +1,21 @@
 import argparse
 import json
 from textwrap import dedent
+from typing import Any, Dict, List, Optional
 
-from ceph_volume import conf, terminal
 from ceph_volume.util.disk import human_readable_size
-from ceph_volume_zfs.util.disk import list_ceph_zpools
+from ceph_volume.util.zfs import normalize_diskname
+from ceph_volume.util.zfs.zpool import list_ceph_zpools
 
 
-class List(object):
+class ListCmd(object):
 
     help = 'List Ceph OSDs backed by ZFS'
 
-    def __init__(self, argv):
+    def __init__(self, argv: List[str]) -> None:
         self.argv = argv
 
-    def _matches(self, entry, wanted):
+    def _matches(self, entry: Dict[str, Any], wanted: Optional[str]) -> bool:
         """
         A filter argument can be an OSD id ('5'), a pool name
         ('ceph-osd-5'), or a zvol device path
@@ -34,12 +35,13 @@ class List(object):
             if wanted in (zvol['device'], zvol['dataset'], zvol['name']):
                 return True
         for vdev in entry.get('vdevs', []):
-            # match /dev/ada0 or bare ada0
-            if wanted == vdev['path'] or wanted == vdev['path'].replace('/dev/', ''):
+            # match /dev/ada0, bare ada0, and either written with a
+            # GEOM suffix the other side does not carry
+            if normalize_diskname(wanted) == normalize_diskname(vdev['path']):
                 return True
         return False
 
-    def plain_report(self, entries):
+    def plain_report(self, entries: List[Dict[str, Any]]) -> str:
         if not entries:
             return 'No ZFS-backed Ceph OSDs found.\n'
         lines = []
@@ -85,16 +87,15 @@ class List(object):
         lines.append('')
         return '\n'.join(lines)
 
-    def format_report(self, entries):
-        fmt = getattr(conf, 'format', None)
-        if fmt == 'json':
+    def format_report(self, entries: List[Dict[str, Any]]) -> None:
+        if self.args.format == 'json':
             print(json.dumps(entries))
-        elif fmt == 'json-pretty' or getattr(conf, 'json', False):
+        elif self.args.format == 'json-pretty':
             print(json.dumps(entries, indent=4, sort_keys=True))
         else:
             print(self.plain_report(entries))
 
-    def main(self):
+    def main(self) -> None:
         sub_command_help = dedent("""
         List the ZFS-backed Ceph OSDs on this host.
 
@@ -111,7 +112,7 @@ class List(object):
           ceph-volume zfs list 5
           ceph-volume zfs list ceph-osd-5
           ceph-volume zfs list /dev/ada0
-          ceph-volume zfs -j list
+          ceph-volume zfs list --format json-pretty
         """)
         parser = argparse.ArgumentParser(
             prog='ceph-volume zfs list',
@@ -124,8 +125,13 @@ class List(object):
             default=None,
             help='Optional OSD id, OSD fsid, pool name, or zvol device path',
         )
+        parser.add_argument(
+            '--format',
+            choices=['plain', 'json', 'json-pretty'],
+            default='plain',
+            help='Output format',
+        )
         self.args = parser.parse_args(self.argv)
 
         entries = [e for e in list_ceph_zpools() if self._matches(e, self.args.filter)]
         self.format_report(entries)
-

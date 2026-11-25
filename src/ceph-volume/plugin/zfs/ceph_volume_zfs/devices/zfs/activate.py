@@ -1,17 +1,18 @@
 import argparse
 from textwrap import dedent
+from typing import List
 
-from ceph_volume_zfs.objectstore import Zfs
+from ceph_volume.objectstore.zfs import Zfs
 
 
 class Activate(object):
 
     help = 'Activate a prepared ZFS-backed OSD'
 
-    def __init__(self, argv):
+    def __init__(self, argv: List[str]) -> None:
         self.argv = argv
 
-    def main(self):
+    def main(self) -> None:
         sub_command_help = dedent("""
         Rebuild a prepared OSD's runtime directory so ceph-osd can run
         against it.
@@ -28,8 +29,8 @@ class Activate(object):
         No monitor contact is needed.
 
         NOTE: this does not start the daemon by default. There is no
-        systemd on FreeBSD and no rc.d integration yet, so --start
-        just execs ceph-osd unsupervised.
+        systemd on FreeBSD, so --start hands the OSD to the system's
+        own rc.d service: service ceph_osd onestart.
 
         Examples:
           ceph-volume zfs activate --osd-id 5
@@ -63,8 +64,9 @@ class Activate(object):
             action='store_true',
             default=False,
             help=(
-                'Also start ceph-osd. Unsupervised -- it will not restart '
-                'on its own if it dies (no rc.d integration yet).'
+                'Also start the OSD, through the ceph_osd rc.d script. '
+                'daemon(8) supervises it and restarts it after '
+                'ceph_restart_delay seconds (10 by default) if it dies.'
             ),
         )
         parser.add_argument(
@@ -84,4 +86,3 @@ class Activate(object):
             objectstore.activate_all()
         else:
             objectstore.activate()
-
