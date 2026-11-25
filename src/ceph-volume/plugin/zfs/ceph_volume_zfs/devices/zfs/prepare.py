@@ -1,17 +1,18 @@
 import argparse
 from textwrap import dedent
+from typing import List
 
-from ceph_volume_zfs.objectstore import Zfs
+from ceph_volume.objectstore.zfs import Zfs
 
 
 class Prepare(object):
 
     help = 'Prepare a device'
 
-    def __init__(self, argv):
+    def __init__(self, argv: List[str]) -> None:
         self.argv = argv
 
-    def main(self):
+    def main(self) -> None:
         sub_command_help = dedent("""
         Prepare a device to be used as a ZFS-backed Ceph OSD: creates a
         zpool on the device, a zvol inside it to serve as the raw
@@ -26,16 +27,8 @@ class Prepare(object):
         names, every command that would run) without touching
         anything or contacting a mon. Safe to run repeatedly.
 
-        --test: a ZFS-only run. Creates the real zpool and zvol on the
-        target device and tags them with the ceph:* properties, but
-        skips every step that needs a Ceph binary or a live mon
-        ("ceph osd new", the monmap, the keyring, "ceph-osd --mkfs").
-        Useful for exercising the ZFS side standalone. It writes real
-        data to the device but does NOT produce a usable OSD.
-
         Examples:
           ceph-volume zfs prepare --data /dev/ada0 -n
-          ceph-volume zfs prepare --data /dev/ada0 --test
           ceph-volume zfs prepare --data /dev/ada0 --osd-id 5 --osd-fsid <uuid>
         """)
         parser = argparse.ArgumentParser(
@@ -63,18 +56,6 @@ class Prepare(object):
             action='store_true',
             default=False,
             help='Print the plan and every command that would run -- nothing is executed, no mon contact.',
-        )
-        parser.add_argument(
-            '--test',
-            action='store_true',
-            default=False,
-            help=(
-                'ZFS-only run: creates the real zpool/zvol on --data '
-                'and tags them, but skips everything requiring Ceph '
-                'binaries or a mon ("ceph osd new", monmap, keyring, '
-                '"ceph-osd --mkfs"). Writes real data to the device, '
-                'but does NOT produce a usable OSD.'
-            ),
         )
         parser.add_argument(
             '--block.db',
@@ -136,24 +117,6 @@ class Prepare(object):
             ),
         )
         parser.add_argument(
-            '--zvol-props',
-            default=None,
-            help=(
-                'ZFS properties for the data zvol, given to "zfs create -o": '
-                'property=value, separated by spaces or commas, e.g. '
-                '"volblocksize=4K,logbias=throughput,compression=off,'
-                'primarycache=metadata". volblocksize can only be set now, '
-                'not afterwards.'
-            ),
-        )
-        parser.add_argument(
-            '--db-zvol-props',
-            default=None,
-            help=(
-                'The same, for the db and wal zvols (--block.db, --block.wal).'
-            ),
-        )
-        parser.add_argument(
             '--no-tmpfs',
             action='store_true',
             default=False,
@@ -174,6 +137,12 @@ class Prepare(object):
             action='store_true',
             default=False,
             help='(not yet supported by the zfs backend)',
+        )
+        parser.add_argument(
+            '-v', '--verbose',
+            action='store_true',
+            default=False,
+            help='Log each step as it is carried out',
         )
         self.args = parser.parse_args(self.argv)
 

@@ -1,17 +1,18 @@
 import argparse
 from textwrap import dedent
+from typing import List
 
-from ceph_volume_zfs.objectstore import Zfs
+from ceph_volume.objectstore.zfs import Zfs
 
 
 class Activate(object):
 
     help = 'Activate a prepared ZFS-backed OSD'
 
-    def __init__(self, argv):
+    def __init__(self, argv: List[str]) -> None:
         self.argv = argv
 
-    def main(self):
+    def main(self) -> None:
         sub_command_help = dedent("""
         Rebuild a prepared OSD's runtime directory so ceph-osd can run
         against it.

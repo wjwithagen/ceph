@@ -2,14 +2,14 @@ import argparse
 import os
 import re
 from textwrap import dedent
+from typing import Any, Dict, List, Tuple
 
 from ceph_volume import conf, process, terminal
-from ceph_volume_zfs.util.disk import (
-    get_gpart_info,
-    get_zpool_membership,
-    get_mount_info,
-    get_swap_info,
+from ceph_volume.util.zfs.gpart import get_gpart_info
+from ceph_volume.util.zfs.mount import get_mount_info, get_swap_info
+from ceph_volume.util.zfs.zpool import (
     get_zpool_ceph_properties,
+    get_zpool_membership,
     zpool_is_ceph_managed,
 )
 
@@ -18,10 +18,11 @@ class Zap(object):
 
     help = 'Zap a device'
 
-    def __init__(self, argv):
+    def __init__(self, argv: List[str]) -> None:
         self.argv = argv
+        self.args: argparse.Namespace = None  # type: ignore[assignment]
 
-    def build_commands(self, diskname, gpart):
+    def build_commands(self, diskname: str, gpart: Dict[str, Any]) -> Tuple[List[List[str]], List[List[str]]]:
         """
         Returns two lists:
           - labelclear_commands: best-effort. A failure here (e.g.
@@ -42,11 +43,14 @@ class Zap(object):
             them. Destroying an already-empty scheme does not hit
             this.
 
-        labelclear only targets actual freebsd-zfs partitions -- if
-        there are none, labelclear_commands is empty.
+        labelclear targets the whole device first (catches whole-disk
+        pools and tail labels that survive repartitioning), then each
+        freebsd-zfs partition individually.
         """
         zfs_partitions = [p for p in gpart.get('partitions', []) if p.get('type') == 'freebsd-zfs']
-        labelclear_targets = ['/dev/{}'.format(p['name']) for p in zfs_partitions]
+        # Whole device first, then individual partitions.
+        labelclear_targets = ['/dev/{}'.format(diskname)]
+        labelclear_targets += ['/dev/{}'.format(p['name']) for p in zfs_partitions]
 
         labelclear_commands = [
             ['/sbin/zpool', 'labelclear', '-f', target] for target in labelclear_targets
@@ -64,15 +68,13 @@ class Zap(object):
             index = m.group(1)
             destroy_commands.append(['/sbin/gpart', 'delete', '-i', index, diskname])
         destroy_commands.append(['/sbin/gpart', 'destroy', '-F', diskname])
-        destroy_commands.append(
-            ['/bin/dd', 'if=/dev/zero', 'of=/dev/{}'.format(diskname), 'bs=1m', 'count=10']
-        )
+        # dd removed: whole-device labelclear handles begin + tail labels
         return labelclear_commands, destroy_commands
 
-    def _osd_path(self, osd_id):
+    def _osd_path(self, osd_id: str) -> str:
         return '/var/lib/ceph/osd/{}-{}'.format(conf.cluster, osd_id)
 
-    def remove_osd_path(self, osd_id):
+    def remove_osd_path(self, osd_id: str) -> None:
         """
         Unmounts and removes /var/lib/ceph/osd/<cluster>-<id>, left
         behind after the OSD's pool is destroyed. It's a tmpfs, so it
@@ -101,11 +103,11 @@ class Zap(object):
         except OSError as error:
             terminal.warning('Could not remove {}: {}'.format(path, error))
 
-    def _vlog(self, msg):
-        if getattr(conf, 'verbose', False):
+    def _vlog(self, msg: str) -> None:
+        if self.args is not None and self.args.verbose:
             terminal.info(msg)
 
-    def zap_device(self, diskname):
+    def zap_device(self, diskname: str) -> bool:
         """
         diskname: bare device name, e.g. 'ada0' (no /dev/ prefix)
         """
@@ -170,7 +172,7 @@ class Zap(object):
             # Any other pool -- zroot, a user's data pool -- has no
             # such marker and is never destroyed, no matter what flags
             # are passed.
-            if not zpool_is_ceph_managed(pool_name):
+            if not zpool_is_ceph_managed(pool_name):  # type: ignore[arg-type]
                 terminal.error(
                     'Refusing to destroy zpool "{}": it is not marked as '
                     'created by ceph-volume-zfs (no '
@@ -179,7 +181,7 @@ class Zap(object):
                 )
                 return False
 
-            props = get_zpool_ceph_properties(pool_name)
+            props = get_zpool_ceph_properties(pool_name)  # type: ignore[arg-type]
             terminal.warning(
                 '--destroy: zpool "{}" is a ceph-volume-zfs OSD '
                 '(osd_id={}, osd_fsid={}) and will be DESTROYED.'.format(
@@ -194,7 +196,7 @@ class Zap(object):
                 'separate, deliberate step).'
             )
             destroy_cmd = ['/sbin/zpool', 'destroy', pool_name]
-            terminal.warning('  ' + ' '.join(destroy_cmd))
+            terminal.warning('  ' + ' '.join(destroy_cmd))  # type: ignore[arg-type]
             osd_id_plan = props.get('osd_id')
             if osd_id_plan:
                 terminal.warning('  ' + ' '.join(
@@ -254,31 +256,16 @@ class Zap(object):
         # that's expected, not a reason to stop. It can't leave the
         # disk worse off either way.
         for cmd in commands_labelclear:
-            # verbose_on_failure=False: with no label to clear zpool says
-            # "failed to clear label" on stderr. That is the expected
-            # outcome here, so it is only shown with -v.
-            out, err, rc = process.call(cmd, verbose_on_failure=False)
-            if rc == 0:
-                continue
-            if any('failed to clear label' in line for line in err):
+            out, err, rc = process.call(cmd)
+            if rc != 0:
                 terminal.warning(
                     '/dev/{}: labelclear on {} found nothing to clear (rc={}), continuing.'.format(
                         diskname, cmd[-1], rc
                     )
                 )
-                for line in err:
-                    self._vlog('    stderr: {}'.format(line))
-            else:
-                # Anything else (no such device, permission denied...) is
-                # a real problem; show what zpool said.
-                terminal.warning(
-                    '/dev/{}: labelclear on {} failed (rc={}), continuing: {}'.format(
-                        diskname, cmd[-1], rc, ' '.join(err).strip()
-                    )
-                )
 
-        # gpart destroy and dd are strict: either can leave the disk
-        # in a half-modified state if they fail, so a failure here
+        # gpart destroy is strict: it can leave the disk in a
+        # half-modified state if it fails, so a failure here
         # stops the zap immediately.
         for cmd in commands_destroy:
             out, err, rc = process.call(cmd)
@@ -293,7 +280,7 @@ class Zap(object):
         terminal.success('Zapped /dev/{} -- disk is now pristine (no GPT).'.format(diskname))
         return True
 
-    def main(self):
+    def main(self) -> None:
         sub_command_help = dedent("""
         Zap one or more devices: wipes any existing partition table
         and ZFS labels, leaving a pristine disk with no GPT.
@@ -348,6 +335,12 @@ class Zap(object):
             action='store_true',
             default=False,
             help='Actually execute the zap. Without this, commands are only printed.',
+        )
+        parser.add_argument(
+            '-v', '--verbose',
+            action='store_true',
+            default=False,
+            help='Log each step as it is carried out',
         )
         self.args = parser.parse_args(self.argv)
 
