@@ -433,7 +433,7 @@ information about the Network Time Protocol (NTP). Your organization might
 already have quality internal NTP servers available.  Sources for NTP
 server appliances include the following:
 
-* Microsemi (formerly Symmetricom) `https://microsemi.com <https://www.microsemi.com/product-directory/3425-timing-synchronization>`_
+* Microchip (formerly Microsemi and Symmetricom) `https://microchip.com <https://www.microchip.com/en-us/products/clock-and-timing/systems/enterprise-network-time-servers>`_
 * EndRun `https://endruntechnologies.com <https://endruntechnologies.com/products/ntp-time-servers>`_
 * Netburner `https://www.netburner.com <https://www.netburner.com/products/network-time-server/pk70-ex-ntp-network-time-server>`_
 
@@ -717,9 +717,6 @@ You can find help on IRC in #ceph and #ceph-devel on OFTC (server
 irc.oftc.net), or at ``dev@ceph.io`` and ``ceph-users@ceph.io``. Make
 sure that you have prepared your logs and that you have them ready upon
 request.
-
-The upstream Ceph Slack workspace can be joined at this address:
-https://ceph-storage.slack.com/
 
 See https://ceph.io/en/community/connect/ for current (as of December 2023)
 information on getting in contact with the upstream Ceph community.

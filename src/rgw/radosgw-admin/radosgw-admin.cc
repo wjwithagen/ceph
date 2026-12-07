@@ -181,7 +181,7 @@ void usage()
   cout << "  account rm                       remove an account\n";
   cout << "  account list                     list all account ids\n";
   cout << "  bucket list                      list buckets (specify --allow-unordered for faster, unsorted listing)\n";
-  cout << "  bucket limit check               show bucket sharding stats\n";
+  cout << "  bucket limit check               show bucket sharding stats (optional --uid or --bucket)\n";
   cout << "  bucket link                      link bucket to specified user\n";
   cout << "  bucket unlink                    unlink bucket from specified user\n";
   cout << "  bucket stats                     returns bucket statistics\n";
@@ -191,6 +191,7 @@ void usage()
   cout << "  bucket check                     check bucket index by verifying size and object count stats\n";
   cout << "  bucket check olh                 check for olh index entries and objects that are pending removal\n";
   cout << "  bucket check unlinked            check for object versions that are not visible in a bucket listing \n";
+  cout << "  bucket check orphan              check versioned buckets for list entries without corresponding instance entries\n";
   cout << "  bucket chown                     link bucket to specified user and update its object ACLs\n";
   cout << "  bucket reshard                   reshard bucket\n";
   cout << "  bucket set-min-shards            set the minimum number of shards that dynamic resharding will consider for a bucket\n";
@@ -627,6 +628,7 @@ static SimpleCmd::Commands all_cmds = {
   { "bucket check", OPT::BUCKET_CHECK },
   { "bucket check olh", OPT::BUCKET_CHECK_OLH },
   { "bucket check unlinked", OPT::BUCKET_CHECK_UNLINKED },
+  { "bucket check orphan", OPT::BUCKET_CHECK_ORPHAN },
   { "bucket sync checkpoint", OPT::BUCKET_SYNC_CHECKPOINT },
   { "bucket sync info", OPT::BUCKET_SYNC_INFO },
   { "bucket sync status", OPT::BUCKET_SYNC_STATUS },
@@ -6863,7 +6865,7 @@ int main(int argc, const char **argv)
       if (!access_key.empty() && !user_op.found_by_key) {
         cerr << "ERROR: could not find user for access-key: "
              << access_key << std::endl;
-        return -ENOENT;
+        return ENOENT;
       }
       cerr << "user.init failed: " << cpp_strerror(-ret) << std::endl;
       return -ret;
@@ -7680,6 +7682,23 @@ int main(int argc, const char **argv)
     int max = 1000;
 
     bool truncated;
+
+    if (!bucket_name.empty()) {
+      ret = init_bucket(tenant, bucket_name, bucket_id, &bucket);
+      if (ret < 0) {
+	cerr << "ERROR: could not init bucket: " << cpp_strerror(-ret)
+	     << std::endl;
+	return -ret;
+      }
+      if (!rgw::sal::User::empty(user) &&
+	  bucket->get_info().owner != rgw_owner{user->get_id()}) {
+	cerr << "ERROR: bucket owner does not match --uid" << std::endl;
+	return ENOENT;
+      }
+      ret = RGWBucketAdminOp::limit_check(driver, *bucket, stream_flusher,
+					  null_yield, dpp(), warnings_only);
+      return -ret;
+    }
 
     if (!rgw::sal::User::empty(user)) {
       user_ids.push_back(user->get_id().id);
@@ -9474,6 +9493,15 @@ next:
       return 0;
     }
     RGWBucketAdminOp::check_index_unlinked(store, bucket_op, stream_flusher, dpp());
+  }
+
+  if (opt_cmd == OPT::BUCKET_CHECK_ORPHAN) {
+    rgw::sal::RadosStore* store = dynamic_cast<rgw::sal::RadosStore*>(driver);
+    if (!store) {
+      cerr << "WARNING: this command is only relevant when the cluster has a RADOS backing store." << std::endl;
+      return 0;
+    }
+    RGWBucketAdminOp::check_index_orphan(store, bucket_op, stream_flusher, dpp());
   }
 #endif
 

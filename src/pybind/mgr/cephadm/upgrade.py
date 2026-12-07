@@ -2,6 +2,7 @@ import errno
 import json
 import logging
 import time
+import traceback
 import datetime
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -9,6 +10,10 @@ from typing import TYPE_CHECKING, Optional, Dict, List, Tuple, Any, cast, Set, U
 from cephadm.services.service_registry import service_registry
 
 import orchestrator
+from cephadm.image_prepull import (
+    PrePullBatchResult,
+    UpgradeImagePrePull,
+)
 from cephadm.registry import Registry
 from cephadm.serve import CephadmServe
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec
@@ -18,7 +23,6 @@ from cephadm.utils import (
     CEPH_UPGRADE_ORDER,
     CEPH_TYPES,
     CEPH_IMAGE_TYPES,
-    INGRESS_TYPES,
     NON_CEPH_IMAGE_TYPES,
     MONITORING_STACK_TYPES,
     GATEWAY_TYPES,
@@ -29,11 +33,13 @@ from cephadm.utils import (
     allowed_ciphers_are_aes256k_only,
     auth_allowed_cipher_names_from_mon_map,
     auth_service_cipher_name_from_mon_map,
+    SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES,
 )
 from cephadm.ssh import HostConnectionError
 from orchestrator import OrchestratorError, DaemonDescription, DaemonDescriptionStatus, daemon_type_to_service
 from ceph.cephadm.version_entry import UpgradeStatus
-
+from ceph.deployment.service_spec import NvmeofServiceSpec
+from cephadm.services.nvmeof import NvmeofService
 from mgr_module import MonCommandFailed
 
 if TYPE_CHECKING:
@@ -53,6 +59,10 @@ CEPH_MDSMAP_NOT_JOINABLE = (1 << 0)
 # Health warnings to mute when upgrade starts and unmute
 # when upgrade completes as they could be handled by the
 # upgrade process.
+#
+# Mutes an operator already applied are left alone. Cephadm records
+# the warnings it mutes itself and clears only those when the upgrade
+# finishes or is stopped, so an existing sticky mute is not removed.
 #
 # TODO: need a better way to handle these for staggered upgrades
 # currently they just disappear and re-appear as each bit of the
@@ -90,6 +100,32 @@ def x86_64_isa_level_to_int(level: Optional[str]) -> Optional[int]:
         return int(level[len(prefix):])
     except ValueError:
         return None
+
+
+def health_mute_flags_from_report(health: Any) -> Optional[Dict[str, bool]]:
+    """Map muted health-check code to its sticky flag.
+
+    ``None`` means the report has no usable ``mutes`` array. An empty
+    dict means nothing is currently muted.
+    """
+    if not isinstance(health, dict):
+        return None
+    if 'mutes' in health:
+        mutes = health.get('mutes')
+    elif isinstance(health.get('health'), dict) and 'mutes' in health['health']:
+        mutes = health['health'].get('mutes')
+    else:
+        return None
+    if not isinstance(mutes, list):
+        return None
+    flags: Dict[str, bool] = {}
+    for mute in mutes:
+        if not isinstance(mute, dict):
+            continue
+        code = mute.get('code')
+        if isinstance(code, str) and code:
+            flags[code] = bool(mute.get('sticky', False))
+    return flags
 
 
 def normalize_image_digest(digest: str, default_registry: str) -> str:
@@ -242,6 +278,17 @@ def request_osd_ok_to_upgrade_report(
     return report
 
 
+def _short_ceph_version(version: Optional[str]) -> Optional[str]:
+    if not version:
+        return None
+    if version.startswith('ceph version'):
+        parts = version.split(' ')
+        if len(parts) >= 3 and parts[2]:
+            return parts[2]
+        return None
+    return version
+
+
 class UpgradeState:
     def __init__(self,
                  target_name: str,
@@ -270,6 +317,8 @@ class UpgradeState:
                  has_set_cephx_allowed_ciphers: Optional[bool] = False,
                  health_warnings_muted: Optional[bool] = False,
                  health_warnings_mute_skipped: Optional[bool] = False,
+                 health_warnings_muted_by_upgrade: Optional[List[str]] = None,
+                 target_image_pre_pull_hosts: Optional[List[str]] = None,
                  ):
 
         self._target_name: str = target_name  # Use CephadmUpgrade.target_image instead.
@@ -303,6 +352,10 @@ class UpgradeState:
         # set when the mutes were deliberately not applied, so the decision is
         # made once per upgrade rather than on every _do_upgrade pass
         self.health_warnings_mute_skipped = health_warnings_mute_skipped
+        # Warnings this upgrade muted. None means the upgrade started
+        # before that list was stored, so every mid-upgrade mute is cleared.
+        self.health_warnings_muted_by_upgrade = health_warnings_muted_by_upgrade
+        self.target_image_pre_pull_hosts = list(target_image_pre_pull_hosts or [])
 
     def to_json(self) -> dict:
         return {
@@ -330,6 +383,8 @@ class UpgradeState:
             'has_set_cephx_allowed_ciphers': self.has_set_cephx_allowed_ciphers,
             'health_warnings_muted': self.health_warnings_muted,
             'health_warnings_mute_skipped': self.health_warnings_mute_skipped,
+            'health_warnings_muted_by_upgrade': self.health_warnings_muted_by_upgrade,
+            'target_image_pre_pull_hosts': self.target_image_pre_pull_hosts,
         }
 
     @classmethod
@@ -376,6 +431,9 @@ class CephadmUpgrade:
         # report (``osds_in_crush_bucket``). Used so ok-to-stop ``known`` (cluster-wide)
         # cannot schedule OSDs outside the bucket.
         self._ok_to_upgrade_osds_in_crush_bucket: Optional[Set[str]] = None
+        self._logged_health_mute_read_failure = False
+        self._nvmeof_disabled_daemons: Set[str] = set()
+        self.image_prepull = UpgradeImagePrePull(self)
 
     @property
     def target_image(self) -> str:
@@ -387,6 +445,15 @@ class CephadmUpgrade:
 
         # FIXME: we assume the first digest is the best one to use
         return self.upgrade_state.target_digests[0]
+
+    def _announce_target(self, target_version: str,
+                         target_digests: Optional[List[str]]) -> None:
+        (target_major, _) = target_version.split('.', 1)
+        target_major_name = self.mgr.lookup_release_name(int(target_major))
+        logger.info('Upgrade: Target is version %s (%s)' % (
+            target_version, target_major_name))
+        logger.info('Upgrade: Target container is %s, digests %s' % (
+            self.target_image, target_digests))
 
     def _upgrade_status_osd_bucket_scope_active(self) -> bool:
         """True when upgrade state selects OSD bucket scope"""
@@ -447,13 +514,13 @@ class CephadmUpgrade:
         for d in daemons:
             if not d.daemon_type:
                 continue
-            if d.daemon_type in INGRESS_TYPES:
-                completed = any(dig in self.upgrade_state.target_digests
-                                for dig in (d.deployed_by or []))
+            if d.daemon_type in NON_CEPH_IMAGE_TYPES:
+                upgraded = any(dig in self.upgrade_state.target_digests
+                               for dig in (d.deployed_by or []))
             else:
-                completed = any(dig in self.upgrade_state.target_digests
-                                for dig in (d.container_image_digests or []))
-            completed_daemons.append((d.daemon_type, completed))
+                upgraded = any(dig in self.upgrade_state.target_digests
+                               for dig in (d.container_image_digests or []))
+            completed_daemons.append((d.daemon_type, upgraded))
 
         done = len([True for completion in completed_daemons if completion[1]])
 
@@ -796,15 +863,69 @@ class CephadmUpgrade:
         # the upgrade is going to rotate for us
         return not any(w in health_checks for w in MID_UPGRADE_MUTED_WARNINGS)
 
-    def _mute_upgrade_related_health_warnings(self) -> bool:
+    def _current_health_mute_flags(self) -> Optional[Dict[str, bool]]:
+        """Return code -> sticky for mutes currently set on the cluster.
+
+        ``None`` means the current mutes could not be read. Callers must
+        not add or remove mutes in that case.
+        """
+        try:
+            _, out, _ = self.mgr.check_mon_command({
+                'prefix': 'health',
+                'format': 'json',
+            })
+            health = json.loads(out)
+        except Exception as e:
+            self._log_health_mute_read_failure(str(e))
+            return None
+        flags = health_mute_flags_from_report(health)
+        if flags is None:
+            self._log_health_mute_read_failure('health report has no mutes array')
+        return flags
+
+    def _log_health_mute_read_failure(self, reason: str) -> None:
+        # _do_upgrade retries until this succeeds, so log the first failure
+        # loudly and keep later ones quiet.
+        message = 'Failed to read health mutes before changing them for upgrade: %s'
+        if self._logged_health_mute_read_failure:
+            self.mgr.log.debug(message, reason)
+            return
+        self._logged_health_mute_read_failure = True
+        self.mgr.log.error(message, reason)
+
+    def _mute_upgrade_related_health_warnings(self) -> Optional[bool]:
+        """Mute the upgrade warnings the operator has not already muted.
+
+        Returns True when the mute pass ran, False when muting was
+        skipped because the cluster's cephx state is already secure and
+        None when the mutes currently set on the cluster could not be
+        read -- no mute is changed in that case and the caller should
+        retry on its next pass.
+        """
         if self._should_skip_cephx_health_mutes():
             logger.info(
                 'Upgrade: cephx keys and ciphers are already secure, not muting auth health warnings'
             )
             return False
+        already_muted = self._current_health_mute_flags()
+        if already_muted is None:
+            return None
+        to_mute: List[str] = []
         for health_warning_name in MID_UPGRADE_MUTED_WARNINGS:
+            if health_warning_name in already_muted:
+                self.mgr.log.info(
+                    'Leaving existing mute for %s (sticky=%s) in place during upgrade',
+                    health_warning_name, already_muted[health_warning_name])
+                continue
+            to_mute.append(health_warning_name)
+        if self.upgrade_state is not None:
+            self.upgrade_state.health_warnings_muted_by_upgrade = list(to_mute)
+        muted: List[str] = []
+        for health_warning_name in to_mute:
             try:
-                self.mgr.log.info('Muting %s warning for the duration of the upgrade', health_warning_name)
+                self.mgr.log.info(
+                    'Muting %s warning for the duration of the upgrade',
+                    health_warning_name)
                 self.mgr.check_mon_command({
                     'prefix': 'health mute',
                     'code': health_warning_name,
@@ -814,12 +935,48 @@ class CephadmUpgrade:
                 self.mgr.log.error(
                     f'Failed to mute health warning {health_warning_name} during upgrade: {str(e)}'
                 )
+            else:
+                muted.append(health_warning_name)
+        if self.upgrade_state is not None and muted != to_mute:
+            self.upgrade_state.health_warnings_muted_by_upgrade = muted
         return True
 
+    def _ensure_upgrade_health_mutes(self) -> None:
+        """Mute upgrade warnings that the operator has not already muted.
+
+        The list of warnings muted by the upgrade is recorded on the
+        upgrade state, so only those mutes are cleared when the upgrade
+        finishes or is stopped and operator-set mutes survive it.
+        """
+        assert self.upgrade_state
+        if (self.upgrade_state.health_warnings_muted
+                or self.upgrade_state.health_warnings_mute_skipped):
+            return
+        ret = self._mute_upgrade_related_health_warnings()
+        if ret is None:
+            # the mutes currently set could not be read; retry on the
+            # next pass through _do_upgrade
+            return
+        if ret:
+            self.upgrade_state.health_warnings_muted = True
+        else:
+            self.upgrade_state.health_warnings_mute_skipped = True
+        self._save_upgrade_state()
+
+    def _warnings_muted_by_this_upgrade(self) -> List[str]:
+        assert self.upgrade_state
+        recorded = self.upgrade_state.health_warnings_muted_by_upgrade
+        if not isinstance(recorded, list):
+            # Upgrade began before the added mutes were recorded.
+            return list(MID_UPGRADE_MUTED_WARNINGS)
+        return [code for code in recorded if isinstance(code, str)]
+
     def _unmute_upgrade_related_health_warnings(self) -> None:
-        for health_warning_name in MID_UPGRADE_MUTED_WARNINGS:
+        for health_warning_name in self._warnings_muted_by_this_upgrade():
             try:
-                self.mgr.log.info('Unmuting %s warning as upgrade is completed or has been stopped', health_warning_name)
+                self.mgr.log.info(
+                    'Unmuting %s warning as upgrade is completed or has been stopped',
+                    health_warning_name)
                 self.mgr.check_mon_command({
                     'prefix': 'health unmute',
                     'code': health_warning_name,
@@ -914,8 +1071,18 @@ class CephadmUpgrade:
                     len(crush_iterative_bucket_names),
                 )
 
+        # Reuse the validation pull's metadata only when pre-pull is enabled.
+        # Otherwise _do_upgrade() still does the normal first pull.
+        prepull = self.image_prepull.enabled()
         if daemon_types is not None or services is not None or hosts is not None:
-            self._validate_upgrade_filters(target_name, daemon_types, hosts, services)
+            scoped_id, scoped_ver, scoped_digests, scoped_host = (
+                self._validate_upgrade_filters(target_name, daemon_types, hosts, services))
+            if not prepull:
+                scoped_id = scoped_ver = scoped_host = None
+                scoped_digests = None
+        else:
+            scoped_id = scoped_ver = scoped_host = None
+            scoped_digests = None
 
         if self.upgrade_state:
             if self.upgrade_state._target_name != target_name:
@@ -938,6 +1105,9 @@ class CephadmUpgrade:
         self.upgrade_state = UpgradeState(
             target_name=target_name,
             progress_id=str(uuid.uuid4()),
+            target_id=scoped_id,
+            target_digests=scoped_digests,
+            target_version=scoped_ver,
             fail_fs=fail_fs_value,
             daemon_types=daemon_types,
             hosts=hosts,
@@ -948,6 +1118,13 @@ class CephadmUpgrade:
             crush_bucket_name=bucket_name,
             crush_iterative_bucket_names=crush_iterative_bucket_names,
         )
+        if scoped_host:
+            scope_hosts = self.image_prepull.get_upgrade_scope_hosts(
+                self._get_filtered_daemons())
+            if scoped_host in scope_hosts:
+                self.image_prepull.mark_host_done(scoped_host)
+        if prepull and scoped_ver:
+            self._announce_target(scoped_ver, scoped_digests)
         # One-time PG autoscaling decision when upgrade includes OSDs
         if self._upgrade_includes_osds(daemon_types, hosts, services):
             # prior_autoscale: current OSD noautoscale status from osd_map flags (before we touch it)
@@ -980,7 +1157,7 @@ class CephadmUpgrade:
         )
         return 'Initiating upgrade to %s' % (target_name)
 
-    def _validate_upgrade_filters(self, target_name: str, daemon_types: Optional[List[str]] = None, hosts: Optional[List[str]] = None, services: Optional[List[str]] = None) -> None:
+    def _validate_upgrade_filters(self, target_name: str, daemon_types: Optional[List[str]] = None, hosts: Optional[List[str]] = None, services: Optional[List[str]] = None) -> Tuple[Optional[str], Optional[str], Optional[List[str]], Optional[str]]:
         def _latest_type(dtypes: List[str]) -> str:
             # [::-1] gives the list in reverse
             for daemon_type in CEPH_UPGRADE_ORDER[::-1]:
@@ -1012,7 +1189,13 @@ class CephadmUpgrade:
         if self.upgrade_state:
             raise OrchestratorError(
                 'Cannot set values for --daemon-types, --services or --hosts when upgrade already in progress.')
+        # remember the host the validation pull runs on so pre-pull can
+        # count it as already done
+        first_host = self.mgr._any_inventory_host()
         try:
+            # keep the normal command timeout here: this runs in the CLI
+            # command thread and must not hang the client behind the long
+            # pre-pull timeout. The long pull happens in serve.
             with self.mgr.async_timeout_handler('cephadm inspect-image'):
                 target_id, target_version, target_digests = self.mgr.wait_async(
                     CephadmServe(self.mgr)._get_container_image_info(target_name))
@@ -1021,8 +1204,14 @@ class CephadmUpgrade:
         # what we need to do here is build a list of daemons that must already be upgraded
         # in order for the user's selection of daemons to upgrade to be valid. for example,
         # if they say --daemon-types 'osd,mds' but mons have not been upgraded, we block.
+        # We include NON_CEPH_IMAGE_TYPES that are supported as --daemon-types filter
+        # targets (e.g. nvmeof) so ordering is validated between them and other types.
+        # Types that are NOT supported filter targets (monitoring, mgmt-gateway) are
+        # excluded as they only need redeploying and don't participate in ordering checks.
+        non_filter_types = [t for t in NON_CEPH_IMAGE_TYPES
+                            if t not in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES]
         daemons = [d for d in self.mgr.cache.get_daemons(
-        ) if d.daemon_type not in NON_CEPH_IMAGE_TYPES]
+        ) if d.daemon_type not in non_filter_types]
         err_msg_base = 'Cannot start upgrade. '
         # "dtypes" will later be filled in with the types of daemons that will be upgraded with the given parameters
         dtypes = []
@@ -1074,6 +1263,7 @@ class CephadmUpgrade:
             raise OrchestratorError(f'{err_msg_base}Please first upgrade '
                                     f'{", ".join(list(set([d[0].name() for d in n1] + [d[0].name() for d in n2])))}\n'
                                     f'NOTE: Enforced upgrade order is: {" -> ".join(CEPH_TYPES + GATEWAY_TYPES)}')
+        return target_id, _short_ceph_version(target_version), target_digests, first_host
 
     def upgrade_pause(self) -> str:
         if not self.upgrade_state:
@@ -1116,6 +1306,11 @@ class CephadmUpgrade:
         self.mgr.version_tracker.update_cluster_version_status(upgrade_state=self.upgrade_state, status=UpgradeStatus.STOPPED)
         self.upgrade_state = None
         self._ok_to_upgrade_osds_in_crush_bucket = None
+        # cancel any in-flight background pre-pulls: they belong to the
+        # stopped upgrade, and the next `ceph orch upgrade start` must be
+        # able to start its own pulls right away instead of waiting for
+        # these to finish or time out
+        self.image_prepull.reset()
         self._save_upgrade_state()
         self._clear_upgrade_health_checks()
         self.mgr.event.set()
@@ -1153,14 +1348,23 @@ class CephadmUpgrade:
                 })
                 return False
             except Exception as e:
-                logger.exception(f'Upgrade: unexpected exception during _do_upgrade: {str(e)}')
-                logger.error(e.__traceback__)
+                logger.error(
+                    f'Upgrade: unexpected exception during _do_upgrade: {str(e)}\n'
+                    f'{traceback.format_exc()}')
                 self._fail_upgrade('UPGRADE_EXCEPTION', {
                     'severity': 'error',
                     'summary': 'Upgrade: failed due to an unexpected exception',
                     'count': 1,
                     'detail': [f'Unexpected exception occurred during upgrade process: {str(e)}'],
                 })
+                return False
+            if self.image_prepull.pending():
+                # a background pre-pull is in flight: _do_upgrade() only
+                # polled it and did no other work. Report "nothing was
+                # done" so the serve loop sleeps in _serve_sleep() (the
+                # pull's done-callback sets mgr.event and wakes the loop
+                # as soon as the pull finishes) instead of looping
+                # without a pause until then.
                 return False
             return True
         return False
@@ -1830,6 +2034,8 @@ class CephadmUpgrade:
         selected_rgws_by_host: Dict[str, List[DaemonDescription]] = {}
         known_ok_to_stop: List[str] = []
         known_ok_to_upgrade: List[str] = []
+        nvmeof_upgrade_groups: Set[Tuple[str, str]] = set()
+        nvmeof_seen = False
         self._ok_to_upgrade_all_osds_upgraded = False
         for d_entry in need_upgrade:
             d = d_entry[0]
@@ -1918,6 +2124,27 @@ class CephadmUpgrade:
                         and not self._wait_for_ok_to_stop(d, known_ok_to_stop):
                     return False, to_upgrade
 
+            if d.daemon_type == 'nvmeof':
+                nvme_spec = self.mgr.spec_store.all_specs.get(
+                    d.service_name()
+                )
+                if not nvme_spec:
+                    logger.warning(
+                        'Upgrade: unable to find NVMe-oF service spec for %s; '
+                        'continuing upgrade without NVMe-oF group safety checks',
+                        d.name(),
+                    )
+                else:
+                    nvmeof_seen = True
+                    nvme_spec = cast(NvmeofServiceSpec, nvme_spec)
+                    group_key = (
+                        nvme_spec.pool,
+                        nvme_spec.group,
+                    )
+                    if group_key in nvmeof_upgrade_groups:
+                        continue
+                    nvmeof_upgrade_groups.add(group_key)
+
             if (
                 d.daemon_type == 'osd'
                 and self._upgrade_uses_ok_to_upgrade_for_osds()
@@ -1984,6 +2211,9 @@ class CephadmUpgrade:
                         and self.upgrade_state.fail_fs):
                     continue  # do not break
                 break
+
+        if nvmeof_seen and not to_upgrade:
+            return False, to_upgrade
 
         return True, self._limit_gateway_upgrade_batch(to_upgrade)
 
@@ -2091,7 +2321,14 @@ class CephadmUpgrade:
             target_digests = []
         self._rotate_mgr_mon_auth_keys(target_image, target_digests)
         for d_entry in to_upgrade:
-            if self.upgrade_state.remaining_count is not None and self.upgrade_state.remaining_count <= 0 and not d_entry[1]:
+            # d_entry[1] is True for redeploys, False for image upgrades.
+            # For NON_CEPH_IMAGE_TYPES that are supported as --daemon-types
+            # targets (e.g. nvmeof), redeploys are real upgrades that must
+            # count toward the --limit quota.
+            is_real_upgrade = not d_entry[1] or (
+                d_entry[0].daemon_type in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES
+                and d_entry[0].daemon_type not in CEPH_IMAGE_TYPES)
+            if self.upgrade_state.remaining_count is not None and self.upgrade_state.remaining_count <= 0 and is_real_upgrade:
                 self.mgr.log.info(
                     f'Hit upgrade limit of {self.upgrade_state.total_count}. Stopping upgrade')
                 return
@@ -2200,7 +2437,9 @@ class CephadmUpgrade:
                 self.mgr.log.info(
                     f'Hit upgrade limit of {self.upgrade_state.total_count}. Stopping upgrade')
                 return
-            daemon_spec = CephadmDaemonDeploySpec.from_daemon_description(d_entry[0])
+
+            daemon = d_entry[0]
+            daemon_spec = CephadmDaemonDeploySpec.from_daemon_description(daemon)
 
             if daemon_spec.daemon_type in ['osd', 'mds'] and daemon_spec.name() in insecure_key_daemons:
                 # if _rotate_key fails fails it will mark the upgrade as
@@ -2209,12 +2448,69 @@ class CephadmUpgrade:
                     return
 
             action = 'Upgrading' if not d_entry[1] else 'Redeploying'
+            nvmeof_service: Optional[NvmeofService] = None
+            gateway_disabled = (
+                daemon_spec.name() in self._nvmeof_disabled_daemons
+            )
             try:
+                if daemon_spec.daemon_type == 'nvmeof':
+                    nvmeof_service = cast(
+                        NvmeofService,
+                        service_registry.get_service(
+                            daemon_type_to_service('nvmeof')
+                        ),
+                    )
+
+                    # Only ask MON to stop a gateway which is currently
+                    # running. An already-down gateway must remain repairable.
+                    #
+                    # If this gateway was disabled by a previous failed
+                    # redeploy attempt, don't disable it again.
+                    if (
+                        daemon.status == DaemonDescriptionStatus.running
+                        and not gateway_disabled
+                        and self.mgr.spec_store.all_specs.get(
+                            daemon.service_name()
+                        )
+                    ):
+                        result, gateway_disabled = (
+                            nvmeof_service.check_and_disable_gateway(
+                                daemon
+                            )
+                        )
+
+                        if result.retval:
+                            logger.info(
+                                'Upgrade: %s is not safe to stop: %s',
+                                daemon.name(),
+                                result.stderr,
+                            )
+                            continue
+
+                        if gateway_disabled:
+                            self._nvmeof_disabled_daemons.add(
+                                daemon_spec.name()
+                            )
                 self.mgr._daemon_action(
                     daemon_spec,
                     'redeploy',
                     image=target_image if not d_entry[1] else None
                 )
+                if gateway_disabled:
+                    assert nvmeof_service is not None
+                    enable_result = nvmeof_service.enable_gateway(
+                        daemon
+                    )
+                    if enable_result.retval:
+                        raise OrchestratorError(
+                            f'Failed to re-enable NVMe-oF gateway '
+                            f'{daemon_spec.name()} after '
+                            f'{action.lower()}: '
+                            f'{enable_result.stderr}'
+                        )
+                    self._nvmeof_disabled_daemons.discard(
+                        daemon_spec.name()
+                    )
                 self.mgr.cache.metadata_up_to_date[daemon_spec.host] = False
             except Exception as e:
                 logger.exception(
@@ -2232,7 +2528,10 @@ class CephadmUpgrade:
                 })
                 return
             num += 1
-            if self.upgrade_state.remaining_count is not None and not d_entry[1]:
+            is_real_upgrade = not d_entry[1] or (
+                d_entry[0].daemon_type in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES
+                and d_entry[0].daemon_type not in CEPH_IMAGE_TYPES)
+            if self.upgrade_state.remaining_count is not None and is_real_upgrade:
                 self.upgrade_state.remaining_count -= 1
                 self._save_upgrade_state()
 
@@ -2619,24 +2918,50 @@ class CephadmUpgrade:
         target_digests = self.upgrade_state.target_digests
         target_version = self.upgrade_state.target_version
 
+        prepull = self.image_prepull.enabled()
+
         first = False
-        if not target_id or not target_version or not target_digests:
-            # need to learn the container hash
+        first_host: Optional[str] = None
+        need_metadata = not target_id or not target_version or not target_digests
+        if need_metadata:
+            # Serial pull on one host is the source of target metadata. Pre-pull
+            # then distributes self.target_image (digest by default) in batches.
             logger.info('Upgrade: First pull of %s' % target_image)
             self.upgrade_info_str = 'Doing first pull of %s image' % (target_image)
-            try:
-                with self.mgr.async_timeout_handler(f'cephadm inspect-image (image {target_image})'):
-                    target_id, target_version, target_digests = self.mgr.wait_async(
-                        CephadmServe(self.mgr)._get_container_image_info(target_image))
-            except OrchestratorError as e:
-                self._fail_upgrade('UPGRADE_FAILED_PULL', {
-                    'severity': 'warning',
-                    'summary': 'Upgrade: failed to pull target image',
-                    'count': 1,
-                    'detail': [str(e)],
-                })
-                return
-            if not target_version:
+            if prepull:
+                # The long-timeout pull runs as a background task so the
+                # serve loop keeps running; completion is polled on later
+                # serve iterations.
+                outcome = self.image_prepull.first_pull_start_or_poll(target_image)
+                if outcome is None:
+                    return
+                kind, value = outcome
+                if kind == 'error':
+                    self._fail_upgrade('UPGRADE_FAILED_PULL', {
+                        'severity': 'warning',
+                        'summary': 'Upgrade: failed to pull target image',
+                        'count': 1,
+                        'detail': [str(value)],
+                    })
+                    return
+                target_id, target_version, target_digests = value
+                first_host = self.image_prepull.first_pull_host
+            else:
+                try:
+                    with self.mgr.async_timeout_handler(
+                            f'cephadm inspect-image (image {target_image})'):
+                        target_id, target_version, target_digests = self.mgr.wait_async(
+                            CephadmServe(self.mgr)._get_container_image_info(target_image))
+                except OrchestratorError as e:
+                    self._fail_upgrade('UPGRADE_FAILED_PULL', {
+                        'severity': 'warning',
+                        'summary': 'Upgrade: failed to pull target image',
+                        'count': 1,
+                        'detail': [str(e)],
+                    })
+                    return
+            version_token = _short_ceph_version(target_version)
+            if not version_token:
                 self._fail_upgrade('UPGRADE_FAILED_PULL', {
                     'severity': 'warning',
                     'summary': 'Upgrade: failed to pull target image',
@@ -2648,14 +2973,16 @@ class CephadmUpgrade:
             # Short token from ``ceph version …`` inside the target image; this
             # is what the monitor expects for ``osd ok-to-upgrade`` ceph_version
             # (may differ from CLI --ceph-version, e.g. full build id vs tag).
-            self.upgrade_state.target_version = target_version.split(' ')[2]
+            self.upgrade_state.target_version = version_token
             self.upgrade_state.target_digests = target_digests
             self._save_upgrade_state()
             target_image = self.target_image
+            target_version = self.upgrade_state.target_version
             first = True
 
         if target_digests is None:
             target_digests = []
+        assert target_version is not None
         if target_version.startswith('ceph version '):
             # tolerate/fix upgrade state from older version
             self.upgrade_state.target_version = target_version.split(' ')[2]
@@ -2664,10 +2991,7 @@ class CephadmUpgrade:
         target_major_name = self.mgr.lookup_release_name(int(target_major))
 
         if first:
-            logger.info('Upgrade: Target is version %s (%s)' % (
-                target_version, target_major_name))
-            logger.info('Upgrade: Target container is %s, digests %s' % (
-                target_image, target_digests))
+            self._announce_target(target_version, target_digests)
 
         version_error = self._check_target_version(target_version)
         if version_error:
@@ -2691,27 +3015,35 @@ class CephadmUpgrade:
             })
             return
 
+        if prepull:
+            daemons = self._get_filtered_daemons()
+            hosts = self.image_prepull.get_upgrade_scope_hosts(daemons)
+            if first and first_host and first_host in hosts:
+                self.image_prepull.mark_host_done(first_host)
+            if hosts and not self.image_prepull.all_hosts_done(hosts):
+                result = self.image_prepull.pre_pull_next_batch(
+                    self.target_image, target_digests, hosts)
+                if result != PrePullBatchResult.COMPLETE:
+                    return
+
         image_settings = self.get_distinct_container_image_settings()
 
-        if not (self.upgrade_state.health_warnings_muted
-                or self.upgrade_state.health_warnings_mute_skipped):
-            if self._mute_upgrade_related_health_warnings():
-                self.upgrade_state.health_warnings_muted = True
-            else:
-                self.upgrade_state.health_warnings_mute_skipped = True
-            self._save_upgrade_state()
+        self._ensure_upgrade_health_mutes()
         daemons = self._get_filtered_daemons()
-
         upgraded_daemon_count: int = 0
         for daemon_type in CEPH_UPGRADE_ORDER:
             if self.upgrade_state.remaining_count is not None and self.upgrade_state.remaining_count <= 0:
                 # we hit our limit and should end the upgrade
                 # except for cases where we only need to redeploy, but not actually upgrade
                 # the image (which we don't count towards our limit). This case only occurs with mgr
-                # and monitoring stack daemons. Additionally, this case is only valid if
+                # and monitoring/mgmt-gateway daemons. Additionally, this case is only valid if
                 # the active mgr is already upgraded.
+                # NON_CEPH_IMAGE_TYPES that are supported as --daemon-types targets
+                # (e.g. nvmeof) get real upgrades and must respect the limit.
+                redeploy_only_types = [t for t in NON_CEPH_IMAGE_TYPES
+                                       if t not in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES]
                 if any(d in target_digests for d in self.mgr.get_active_mgr_digests()):
-                    if daemon_type not in NON_CEPH_IMAGE_TYPES and daemon_type != 'mgr':
+                    if daemon_type not in redeploy_only_types and daemon_type != 'mgr':
                         continue
                 else:
                     self._mark_upgrade_complete(target_digests, target_image)
@@ -2755,13 +3087,18 @@ class CephadmUpgrade:
                     ceph_daemons = [d for d in self.mgr.cache.get_daemons() if d.daemon_type in CEPH_IMAGE_TYPES]
                     _, n1, n2, __ = self._detect_need_upgrade(ceph_daemons, target_digests, target_image)
                     if not n1 and not n2:
-                        # no ceph daemons need upgrade
-                        need_upgrade_names = [d[0].name() for d in need_upgrade] + \
-                            [d[0].name() for d in need_upgrade_deployer]
-                        dds = [d for d in self.mgr.cache.get_daemons_by_daemon_type(
-                            daemon_type) if d.name() not in need_upgrade_names]
-                        _, ___, n2, ____ = self._detect_need_upgrade(dds, target_digests, target_image)
-                        need_upgrade_deployer += n2
+                        # no ceph daemons need upgrade.
+                        # Types selectable via --daemon-types (nvmeof) are already in
+                        # daemons_of_type, which honours the upgrade filters, reading
+                        # the cache here would redeploy them cluster wide. The rest
+                        # can never be filtered, so they come from the cache.
+                        if daemon_type not in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES:
+                            need_upgrade_names = [d[0].name() for d in need_upgrade] + \
+                                [d[0].name() for d in need_upgrade_deployer]
+                            dds = [d for d in self.mgr.cache.get_daemons_by_daemon_type(
+                                daemon_type) if d.name() not in need_upgrade_names]
+                            _, ___, n2, ____ = self._detect_need_upgrade(dds, target_digests, target_image)
+                            need_upgrade_deployer += n2
                     else:
                         # don't upgrade if ceph image daemons are not yet fully upgraded.
                         need_upgrade_deployer = []

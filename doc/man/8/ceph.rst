@@ -789,11 +789,21 @@ Usage::
 
     ceph mgr module enable <module>
 
-Subcommand ``module disable`` will disable an active Manager module.
+Subcommand ``module disable`` will disable an active Manager module. It
+refuses to disable an always-on module; see ``module force disable``.
 
 Usage::
 
     ceph mgr module disable <module>
+
+Subcommand ``module force disable`` will disable an always-on Manager module.
+Because this disables operations and removes commands that other Ceph tools
+expect, the command requires ``--yes-i-really-mean-it``. Subcommand ``module
+enable`` turns the module back on.
+
+Usage::
+
+    ceph mgr module force disable <module> --yes-i-really-mean-it
 
 Subcommand ``metadata`` will report metadata about all Manager daemons or, if
 the name is specified, a single Manager daemon.
@@ -1657,6 +1667,14 @@ Usage::
 
     osd reweight <int[0-]> <float[0.0-1.0]>
 
+Subcommand ``reweightn`` reweights multiple OSDs in a single OSD map epoch.
+<weights> is a JSON object mapping OSD IDs to weights, both given as strings.
+Each weight is a 16.16 fixed-point integer (``65536`` is 1.0), not a float.
+
+Usage::
+
+    ceph osd reweightn '{"<id>": "<int[0-65536]>", ...}'
+
 Subcommand ``reweight-by-pg`` reweight OSDs by PG distribution
 [overload-percentage-for-consideration, default 120].
 
@@ -1672,6 +1690,10 @@ limits reweight to those OSDs that are more than 20% over the average.
 Usage::
 
     ceph osd reweight-by-utilization {<int[100-]> {<float[0.0-]> {<int[0-]>}}} {--no-increasing}
+
+With ``--no-increasing`` (off by default), OSD weights will not be increased
+even if an OSD is underutilized. The same flag is accepted by
+``test-reweight-by-utilization``.
 
 Subcommand ``rm`` removes OSD(s) <id> [<id>...] from the OSD map.
 
@@ -1719,7 +1741,8 @@ Usage::
 
     ceph osd scrub <who>
 
-Subcommand ``set`` sets cluster-wide <flag> by updating OSD map.
+Subcommand ``set`` sets cluster-wide <flag> by updating the OSD map. More than
+one flag may be given in a single command, separated by spaces.
 The ``full`` flag is not honored anymore since the Mimic release, and
 ``ceph osd set full`` is not supported in the Octopus release.
 
@@ -1727,7 +1750,7 @@ Usage::
 
     ceph osd set pause|noup|nodown|noout|noin|nobackfill|norebalance|
     norecover|noscrub|nodeep-scrub|notieragent|nosnaptrim|
-    pglog_hardlimit|noautoscale
+    pglog_hardlimit|noautoscale [<flag>...]
 
 Subcommand ``setcrushmap`` sets CRUSH map from input file.
 
@@ -1814,13 +1837,14 @@ Usage::
 
     ceph osd unpause
 
-Subcommand ``unset`` unsets cluster-wide <flag> by updating OSD map.
+Subcommand ``unset`` unsets cluster-wide <flag> by updating the OSD map. More
+than one flag may be given in a single command, separated by spaces.
 
 Usage::
 
     ceph osd unset pause|noup|nodown|noout|noin|nobackfill|norebalance|
     norecover|noscrub|nodeep-scrub|notieragent|nosnaptrim|
-    noautoscale
+    noautoscale [<flag>...]
 
 
 pg
@@ -2130,13 +2154,6 @@ Options
 .. option:: --connect-timeout CLUSTER_TIMEOUT
 
    Set a timeout for connecting to the cluster.
-
-.. option:: --no-increasing
-
-   ``--no-increasing`` is off by default. So increasing the OSD weight is allowed
-   using the ``reweight-by-utilization`` or ``test-reweight-by-utilization`` commands.
-   If this option is used with these commands, it will not increase OSD weight
-   even the OSD is underutilized.
 
 .. option:: --block
 

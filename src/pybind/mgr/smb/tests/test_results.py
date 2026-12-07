@@ -1,3 +1,4 @@
+import dataclasses
 import errno
 
 import pytest
@@ -160,7 +161,7 @@ def test_error_result_std():
         ),
     )
     er = smb.results.ErrorResult(share, msg='Whoops share fell down')
-    assert er.mgr_return_value() == -errno.EAGAIN
+    assert er.mgr_return_value() == -11
     assert 'for details' in er.mgr_status_value()
     dump = er.to_simplified()
     assert set(dump) == {'success', 'resource', 'msg'}
@@ -169,6 +170,43 @@ def test_error_result_std():
     assert dump['resource'].get('cluster_id') == 'foo'
     assert dump['resource'].get('share_id') == 'bar'
     assert dump['msg'] == 'Whoops share fell down'
+
+
+def test_error_result_replace():
+    share = smb.resources.Share(
+        cluster_id='foo',
+        share_id='bar',
+        name='Foo Bar',
+        cephfs=smb.resources.CephFSStorage(
+            volume='myvol',
+            path='/',
+        ),
+    )
+    share2 = dataclasses.replace(share, share_id='bar2')
+    er = smb.results.ErrorResult(
+        share,
+        msg='Whoops share fell down',
+        status={'cluster_id': 'foo'},
+    )
+    er.record_warning('mind the gap')
+    er2 = er.replace_resource(share2)
+
+    assert isinstance(er2, smb.results.ErrorResult)
+    assert er2.mgr_return_value() == -11
+    dump = er2.to_simplified()
+    assert set(dump) == {
+        'success',
+        'resource',
+        'msg',
+        'cluster_id',
+        'warnings',
+    }
+    assert dump['success'] is False
+    assert dump['resource'].get('share_id') == 'bar2'
+    assert dump['msg'] == 'Whoops share fell down'
+    assert dump['cluster_id'] == 'foo'
+    assert dump['warnings'] == ['mind the gap']
+    assert er.src is share
 
 
 def test_error_result_bad_keys():
@@ -200,7 +238,7 @@ def test_error_result_good_keys():
         msg='Scruffled by notha clusta',
         status={'cluster_id': 'foo', 'other_cluster_id': 'oof'},
     )
-    assert er.mgr_return_value() == -errno.EAGAIN
+    assert er.mgr_return_value() == -11
     assert 'for details' in er.mgr_status_value()
     dump = er.to_simplified()
     assert set(dump) == {
@@ -226,7 +264,7 @@ def test_invalid_resource_result_std():
         },
         msg='That aint a real thing',
     )
-    assert irr.mgr_return_value() == -errno.EAGAIN
+    assert irr.mgr_return_value() == -11
     assert 'for details' in irr.mgr_status_value()
     dump = irr.to_simplified()
     assert dump['success'] is False
@@ -348,7 +386,7 @@ def test_result_group_two_bad():
         ]
     )
 
-    assert rg.mgr_return_value() == -errno.EAGAIN
+    assert rg.mgr_return_value() == -11
     assert '2 resources' in rg.mgr_status_value()
     dump = rg.to_simplified()
     assert set(dump) == {'success', 'results'}
@@ -624,7 +662,7 @@ def test_result_group_convert_mixed_content():
     rg2 = rg.convert_results(
         (smb.enums.PasswordFilter.NONE, smb.enums.PasswordFilter.BASE64)
     )
-    assert rg.mgr_return_value() == -errno.EAGAIN
+    assert rg.mgr_return_value() == -11
     assert '1 resource' in rg.mgr_status_value()
     dump = rg.to_simplified()
     assert set(dump) == {'success', 'results'}
@@ -974,7 +1012,7 @@ def test_qos_batch_result_unhandled():
     )
 
     assert qbr.success is False
-    assert qbr.mgr_return_value() == -errno.EAGAIN
+    assert qbr.mgr_return_value() == -11
     assert 'Something strange' in qbr.mgr_status_value()
     dump = qbr.to_simplified()
     assert dump['success'] is False

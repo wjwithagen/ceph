@@ -5701,6 +5701,54 @@ def test_object_copy_to_itself_with_metadata():
     response = client.get_object(Bucket=bucket_name, Key='foo123bar')
     assert response['Metadata'] == metadata
 
+@pytest.mark.encryption
+@pytest.mark.fails_on_dbstore
+def test_object_copy_to_itself_sse_c():
+    _test_copy_enc(1000, 'sse-c', 'sse-c', self_copy=True)
+
+@pytest.mark.encryption
+@pytest.mark.fails_on_dbstore
+def test_object_copy_to_itself_sse_kms():
+    _test_copy_enc(1000, 'sse-kms', 'sse-kms', self_copy=True)
+
+@pytest.mark.encryption
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_object_copy_to_itself_sse_kms_no_headers():
+    kms_keyid = get_main_kms_keyid()
+    if kms_keyid is None:
+        pytest.skip('[s3 main] section missing kms_keyid')
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='testobj', Body='A'*1000,
+                      ServerSideEncryption='aws:kms', SSEKMSKeyId=kms_keyid)
+
+    copy_source = {'Bucket': bucket_name, 'Key': 'testobj'}
+    e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name,
+                      CopySource=copy_source, Key='testobj')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidRequest'
+
+    response = client.head_object(Bucket=bucket_name, Key='testobj')
+    assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption'] == 'aws:kms'
+
+@pytest.mark.encryption
+def test_object_copy_sse_c_and_sse_kms():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo123bar', Body='foo')
+
+    copy_source = {'Bucket': bucket_name, 'Key': 'foo123bar'}
+    e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name,
+                      CopySource=copy_source, Key='bar321foo',
+                      ServerSideEncryption='aws:kms',
+                      SSECustomerAlgorithm='AES256',
+                      SSECustomerKey='pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=',
+                      SSECustomerKeyMD5='DWygnHRtgiJ77HCm+1rvHw==')
+    status = _get_status(e.response)
+    assert status == 400
+
 @pytest.mark.fails_on_dbstore
 def test_object_copy_diff_bucket():
     bucket_name1 = get_new_bucket()
@@ -10350,6 +10398,7 @@ def test_lifecycle_cloud_transition():
 @pytest.mark.lifecycle
 @pytest.mark.lifecycle_transition
 @pytest.mark.cloud_transition
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_lifecycle_cloud_transition_object_lock():
     cloud_sc = get_cloud_storage_class()
@@ -14131,6 +14180,41 @@ def test_bucket_policy_put_obj_s3_noenc():
     response = client.put_object(Bucket=bucket_name, Key=key1_str, ServerSideEncryption='AES256')
     assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption'] == 'AES256'
 
+@pytest.mark.encryption
+@pytest.mark.bucket_policy
+@pytest.mark.sse_s3
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_copy_obj_s3_noenc():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    src_key = 'testobj'
+    client.put_object(Bucket=bucket_name, Key=src_key, Body=src_key,
+                      ServerSideEncryption='AES256')
+
+    deny_unencrypted_obj = {
+        "Null" : {
+          "s3:x-amz-server-side-encryption": "true"
+        }
+    }
+
+    p = Policy()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+
+    s = Statement("s3:PutObject", resource, effect="Deny", condition=deny_unencrypted_obj)
+    policy_document = p.add_statement(s).to_json()
+
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    copy_source = {'Bucket': bucket_name, 'Key': src_key}
+
+    # the copy is a new object, so the policy applies to it as well
+    check_access_denied(client.copy_object, Bucket=bucket_name, Key='copy_noenc',
+                        CopySource=copy_source)
+
+    response = client.copy_object(Bucket=bucket_name, Key='copy_enc',
+                                  CopySource=copy_source, ServerSideEncryption='AES256')
+    assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption'] == 'AES256'
 
 @pytest.mark.encryption
 @pytest.mark.bucket_policy
@@ -14386,6 +14470,7 @@ def test_bucket_policy_get_obj_acl_existing_tag():
     assert status == 403
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_lock():
     bucket_name = get_new_bucket_name()
@@ -14419,6 +14504,7 @@ def test_object_lock_put_obj_lock():
     assert response['Status'] == 'Enabled'
 
 
+@pytest.mark.object_lock
 def test_object_lock_put_obj_lock_invalid_bucket():
     bucket_name = get_new_bucket_name()
     client = get_client()
@@ -14435,6 +14521,7 @@ def test_object_lock_put_obj_lock_invalid_bucket():
     assert status == 409
     assert error_code == 'InvalidBucketState'
 
+@pytest.mark.object_lock
 @pytest.mark.versioning
 def test_object_lock_put_obj_lock_enable_after_create():
     bucket_name = get_new_bucket_name()
@@ -14466,6 +14553,7 @@ def test_object_lock_put_obj_lock_enable_after_create():
     response = client.put_object_lock_configuration(Bucket=bucket_name, ObjectLockConfiguration=conf)
     assert response['ResponseMetadata']['HTTPStatusCode'] == 200
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_lock_with_days_and_years():
     bucket_name = get_new_bucket_name()
@@ -14485,6 +14573,7 @@ def test_object_lock_put_obj_lock_with_days_and_years():
     assert error_code == 'MalformedXML'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_lock_invalid_days():
     bucket_name = get_new_bucket_name()
@@ -14503,6 +14592,7 @@ def test_object_lock_put_obj_lock_invalid_days():
     assert error_code == 'InvalidRetentionPeriod'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_lock_invalid_years():
     bucket_name = get_new_bucket_name()
@@ -14521,6 +14611,7 @@ def test_object_lock_put_obj_lock_invalid_years():
     assert error_code == 'InvalidRetentionPeriod'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_lock_invalid_mode():
     bucket_name = get_new_bucket_name()
@@ -14551,6 +14642,7 @@ def test_object_lock_put_obj_lock_invalid_mode():
     assert error_code == 'MalformedXML'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_lock_invalid_status():
     bucket_name = get_new_bucket_name()
@@ -14569,6 +14661,7 @@ def test_object_lock_put_obj_lock_invalid_status():
     assert error_code == 'MalformedXML'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_suspend_versioning():
     bucket_name = get_new_bucket_name()
@@ -14580,6 +14673,7 @@ def test_object_lock_suspend_versioning():
     assert error_code == 'InvalidBucketState'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_get_obj_lock():
     bucket_name = get_new_bucket_name()
@@ -14599,6 +14693,7 @@ def test_object_lock_get_obj_lock():
     assert response['ObjectLockConfiguration'] == conf
 
 
+@pytest.mark.object_lock
 def test_object_lock_get_obj_lock_invalid_bucket():
     bucket_name = get_new_bucket_name()
     client = get_client()
@@ -14609,6 +14704,7 @@ def test_object_lock_get_obj_lock_invalid_bucket():
     assert error_code == 'ObjectLockConfigurationNotFoundError'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_retention():
     bucket_name = get_new_bucket_name()
@@ -14626,6 +14722,7 @@ def test_object_lock_put_obj_retention():
 
 
 
+@pytest.mark.object_lock
 def test_object_lock_put_obj_retention_invalid_bucket():
     bucket_name = get_new_bucket_name()
     client = get_client()
@@ -14639,6 +14736,7 @@ def test_object_lock_put_obj_retention_invalid_bucket():
     assert error_code == 'InvalidRequest'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_retention_invalid_mode():
     bucket_name = get_new_bucket_name()
@@ -14659,6 +14757,7 @@ def test_object_lock_put_obj_retention_invalid_mode():
     assert error_code == 'MalformedXML'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_get_obj_retention():
     bucket_name = get_new_bucket_name()
@@ -14674,6 +14773,7 @@ def test_object_lock_get_obj_retention():
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_get_obj_retention_iso8601():
     bucket_name = get_new_bucket_name()
@@ -14692,6 +14792,7 @@ def test_object_lock_get_obj_retention_iso8601():
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
 
 
+@pytest.mark.object_lock
 def test_object_lock_get_obj_retention_invalid_bucket():
     bucket_name = get_new_bucket_name()
     client = get_client()
@@ -14704,6 +14805,7 @@ def test_object_lock_get_obj_retention_invalid_bucket():
     assert error_code == 'InvalidRequest'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_retention_versionid():
     bucket_name = get_new_bucket_name()
@@ -14720,6 +14822,7 @@ def test_object_lock_put_obj_retention_versionid():
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_retention_override_default_retention():
     bucket_name = get_new_bucket_name()
@@ -14745,6 +14848,7 @@ def test_object_lock_put_obj_retention_override_default_retention():
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_retention_increase_period():
     bucket_name = get_new_bucket_name()
@@ -14762,6 +14866,7 @@ def test_object_lock_put_obj_retention_increase_period():
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_retention_shorten_period():
     bucket_name = get_new_bucket_name()
@@ -14780,6 +14885,7 @@ def test_object_lock_put_obj_retention_shorten_period():
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_retention_shorten_period_bypass():
     bucket_name = get_new_bucket_name()
@@ -14797,6 +14903,7 @@ def test_object_lock_put_obj_retention_shorten_period_bypass():
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_delete_object_with_retention():
     bucket_name = get_new_bucket_name()
@@ -14815,6 +14922,7 @@ def test_object_lock_delete_object_with_retention():
     response = client.delete_object(Bucket=bucket_name, Key=key, VersionId=response['VersionId'], BypassGovernanceRetention=True)
     assert response['ResponseMetadata']['HTTPStatusCode'] == 204
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_delete_multipart_object_with_retention():
     bucket_name = get_new_bucket_name()
@@ -14840,6 +14948,7 @@ def test_object_lock_delete_multipart_object_with_retention():
     response = client.delete_object(Bucket=bucket_name, Key=key, VersionId=response['VersionId'], BypassGovernanceRetention=True)
     assert response['ResponseMetadata']['HTTPStatusCode'] == 204
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_delete_object_with_retention_and_marker():
     bucket_name = get_new_bucket_name()
@@ -14865,6 +14974,7 @@ def test_object_lock_delete_object_with_retention_and_marker():
     response = client.delete_object(Bucket=bucket_name, Key=key, VersionId=response['VersionId'], BypassGovernanceRetention=True)
     assert response['ResponseMetadata']['HTTPStatusCode'] == 204
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_multi_delete_object_with_retention():
     bucket_name = get_new_bucket_name()
@@ -14932,6 +15042,7 @@ def test_object_lock_multi_delete_object_with_retention():
 
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_legal_hold():
     bucket_name = get_new_bucket_name()
@@ -14946,6 +15057,7 @@ def test_object_lock_put_legal_hold():
     assert response['ResponseMetadata']['HTTPStatusCode'] == 200
 
 
+@pytest.mark.object_lock
 def test_object_lock_put_legal_hold_invalid_bucket():
     bucket_name = get_new_bucket_name()
     client = get_client()
@@ -14959,6 +15071,7 @@ def test_object_lock_put_legal_hold_invalid_bucket():
     assert error_code == 'InvalidRequest'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_legal_hold_invalid_status():
     bucket_name = get_new_bucket_name()
@@ -14973,6 +15086,7 @@ def test_object_lock_put_legal_hold_invalid_status():
     assert error_code == 'MalformedXML'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_get_legal_hold():
     bucket_name = get_new_bucket_name()
@@ -14990,6 +15104,7 @@ def test_object_lock_get_legal_hold():
     assert response['LegalHold'] == legal_hold_off
 
 
+@pytest.mark.object_lock
 def test_object_lock_get_legal_hold_invalid_bucket():
     bucket_name = get_new_bucket_name()
     client = get_client()
@@ -15002,6 +15117,7 @@ def test_object_lock_get_legal_hold_invalid_bucket():
     assert error_code == 'InvalidRequest'
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_delete_object_with_legal_hold_on():
     bucket_name = get_new_bucket_name()
@@ -15016,6 +15132,7 @@ def test_object_lock_delete_object_with_legal_hold_on():
     assert error_code == 'AccessDenied'
     client.put_object_legal_hold(Bucket=bucket_name, Key=key, LegalHold={'Status':'OFF'})
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_delete_multipart_object_with_legal_hold_on():
     bucket_name = get_new_bucket_name()
@@ -15038,6 +15155,7 @@ def test_object_lock_delete_multipart_object_with_legal_hold_on():
     assert error_code == 'AccessDenied'
     client.put_object_legal_hold(Bucket=bucket_name, Key=key, LegalHold={'Status':'OFF'})
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_delete_object_with_legal_hold_off():
     bucket_name = get_new_bucket_name()
@@ -15050,6 +15168,7 @@ def test_object_lock_delete_object_with_legal_hold_off():
     assert response['ResponseMetadata']['HTTPStatusCode'] == 204
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_get_obj_metadata():
     bucket_name = get_new_bucket_name()
@@ -15070,6 +15189,7 @@ def test_object_lock_get_obj_metadata():
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=response['VersionId'], BypassGovernanceRetention=True)
 
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_uploading_obj():
     bucket_name = get_new_bucket_name()
@@ -15086,6 +15206,7 @@ def test_object_lock_uploading_obj():
     client.put_object_legal_hold(Bucket=bucket_name, Key=key, LegalHold={'Status':'OFF'})
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=response['VersionId'], BypassGovernanceRetention=True)
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_changing_mode_from_governance_with_bypass():
     bucket_name = get_new_bucket_name()
@@ -15100,6 +15221,7 @@ def test_object_lock_changing_mode_from_governance_with_bypass():
     retention = {'Mode':'COMPLIANCE', 'RetainUntilDate':retain_until}
     client.put_object_retention(Bucket=bucket_name, Key=key, Retention=retention, BypassGovernanceRetention=True)
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_changing_mode_from_governance_without_bypass():
     bucket_name = get_new_bucket_name()
@@ -15117,6 +15239,7 @@ def test_object_lock_changing_mode_from_governance_without_bypass():
     assert status == 403
     assert error_code == 'AccessDenied'
 
+@pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_changing_mode_from_compliance():
     bucket_name = get_new_bucket_name()
@@ -15133,6 +15256,533 @@ def test_object_lock_changing_mode_from_compliance():
     status, error_code = _get_status_and_error_code(e.response)
     assert status == 403
     assert error_code == 'AccessDenied'
+
+def _object_lock_retain_until(seconds):
+    return datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=seconds)
+
+def _object_lock_wait_until(retain_until, margin=2):
+    remaining = (retain_until - datetime.datetime.now(pytz.utc)).total_seconds()
+    if remaining > 0:
+        time.sleep(remaining + margin)
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_delete_object_with_compliance_retention():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                                 ObjectLockRetainUntilDate=_object_lock_retain_until(10))
+    e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key, VersionId=response['VersionId'])
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_delete_object_with_compliance_retention_bypass():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                                 ObjectLockRetainUntilDate=_object_lock_retain_until(10))
+    # BypassGovernanceRetention must not apply to COMPLIANCE mode
+    e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key,
+                      VersionId=response['VersionId'], BypassGovernanceRetention=True)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_multi_delete_object_with_compliance_retention_bypass():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                                 ObjectLockRetainUntilDate=_object_lock_retain_until(10))
+    version_id = response['VersionId']
+
+    delete_response = client.delete_objects(
+        Bucket=bucket_name,
+        Delete={'Objects': [{'Key': key, 'VersionId': version_id}]},
+        BypassGovernanceRetention=True
+    )
+
+    assert ('Deleted' not in delete_response) or (len(delete_response['Deleted']) == 0)
+    assert len(delete_response['Errors']) == 1
+    failed_object = delete_response['Errors'][0]
+    assert failed_object['Code'] == 'AccessDenied'
+    assert failed_object['Key'] == key
+    assert failed_object['VersionId'] == version_id
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_obj_retention_shorten_compliance_bypass():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    retain_until = _object_lock_retain_until(15)
+    client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                      ObjectLockRetainUntilDate=retain_until)
+    retention = {'Mode':'COMPLIANCE', 'RetainUntilDate':retain_until - datetime.timedelta(seconds=10)}
+    e = assert_raises(ClientError, client.put_object_retention, Bucket=bucket_name, Key=key,
+                      Retention=retention, BypassGovernanceRetention=True)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_obj_retention_extend_compliance():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    retain_until = _object_lock_retain_until(5)
+    client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                      ObjectLockRetainUntilDate=retain_until)
+    # extending a COMPLIANCE retention period is always allowed
+    retention = {'Mode':'COMPLIANCE', 'RetainUntilDate':retain_until + datetime.timedelta(seconds=5)}
+    response = client.put_object_retention(Bucket=bucket_name, Key=key, Retention=retention)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+    response = client.get_object_retention(Bucket=bucket_name, Key=key)
+    assert response['Retention']['Mode'] == 'COMPLIANCE'
+    assert response['Retention']['RetainUntilDate'] > retain_until
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_compliance_retention_expiry():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    retain_until = _object_lock_retain_until(5)
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                                 ObjectLockRetainUntilDate=retain_until)
+    version_id = response['VersionId']
+    e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key, VersionId=version_id)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+    # once the retain-until date has passed, the version is deletable without bypass
+    _object_lock_wait_until(retain_until)
+    response = client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_obj_retention_remove():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    client.put_object(Bucket=bucket_name, Body='abc', Key=key)
+    retention = {'Mode':'GOVERNANCE', 'RetainUntilDate':datetime.datetime(2030,1,1,tzinfo=pytz.UTC)}
+    client.put_object_retention(Bucket=bucket_name, Key=key, Retention=retention)
+
+    # a Retention element without Mode and RetainUntilDate cannot remove retention
+    e = assert_raises(ClientError, client.put_object_retention, Bucket=bucket_name, Key=key,
+                      Retention={}, BypassGovernanceRetention=True)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'MalformedXML'
+
+    response = client.get_object_retention(Bucket=bucket_name, Key=key)
+    assert response['Retention'] == retention
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_object_mode_without_date():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Body='abc', Key='file1',
+                      ObjectLockMode='GOVERNANCE')
+    status = _get_status(e.response)
+    assert status == 400
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_object_date_without_mode():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Body='abc', Key='file1',
+                      ObjectLockRetainUntilDate=datetime.datetime(2030,1,1,tzinfo=pytz.UTC))
+    status = _get_status(e.response)
+    assert status == 400
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_put_object_past_retain_until():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Body='abc', Key='file1',
+                      ObjectLockMode='COMPLIANCE',
+                      ObjectLockRetainUntilDate=datetime.datetime.now(pytz.utc) - datetime.timedelta(hours=1))
+    status = _get_status(e.response)
+    assert status == 400
+
+def _object_lock_check_default_retention(client, bucket_name, key, mode, min_delta, max_delta):
+    response = client.head_object(Bucket=bucket_name, Key=key)
+    assert response['ObjectLockMode'] == mode
+    delta = response['ObjectLockRetainUntilDate'] - response['LastModified']
+    assert min_delta <= delta <= max_delta
+    return response['VersionId']
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_default_retention_applied_days():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    conf = {'ObjectLockEnabled':'Enabled',
+            'Rule': {
+                'DefaultRetention':{
+                    'Mode':'GOVERNANCE',
+                    'Days':1
+                }
+            }}
+    client.put_object_lock_configuration(Bucket=bucket_name, ObjectLockConfiguration=conf)
+    key = 'file1'
+    client.put_object(Bucket=bucket_name, Body='abc', Key=key)
+    # retain-until is the object's creation time plus the default period
+    tolerance = datetime.timedelta(seconds=60)
+    _object_lock_check_default_retention(client, bucket_name, key, 'GOVERNANCE',
+                                         datetime.timedelta(days=1) - tolerance,
+                                         datetime.timedelta(days=1) + tolerance)
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_default_retention_applied_years():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    conf = {'ObjectLockEnabled':'Enabled',
+            'Rule': {
+                'DefaultRetention':{
+                    'Mode':'GOVERNANCE',
+                    'Years':1
+                }
+            }}
+    client.put_object_lock_configuration(Bucket=bucket_name, ObjectLockConfiguration=conf)
+    key = 'file1'
+    client.put_object(Bucket=bucket_name, Body='abc', Key=key)
+    # allow for either calendar-year or average-year arithmetic
+    tolerance = datetime.timedelta(seconds=60)
+    _object_lock_check_default_retention(client, bucket_name, key, 'GOVERNANCE',
+                                         datetime.timedelta(days=365) - tolerance,
+                                         datetime.timedelta(days=366) + tolerance)
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_default_retention_not_retroactive():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key)
+    old_version_id = response['VersionId']
+
+    conf = {'ObjectLockEnabled':'Enabled',
+            'Rule': {
+                'DefaultRetention':{
+                    'Mode':'GOVERNANCE',
+                    'Days':1
+                }
+            }}
+    client.put_object_lock_configuration(Bucket=bucket_name, ObjectLockConfiguration=conf)
+
+    # the existing version does not pick up the new default
+    e = assert_raises(ClientError, client.get_object_retention, Bucket=bucket_name, Key=key, VersionId=old_version_id)
+    status = _get_status(e.response)
+    assert status == 404
+
+    # a new version does
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key)
+    new_version_id = response['VersionId']
+    response = client.get_object_retention(Bucket=bucket_name, Key=key, VersionId=new_version_id)
+    assert response['Retention']['Mode'] == 'GOVERNANCE'
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_legal_hold_outlives_retention():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    retain_until = _object_lock_retain_until(5)
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                                 ObjectLockRetainUntilDate=retain_until, ObjectLockLegalHoldStatus='ON')
+    version_id = response['VersionId']
+    try:
+        _object_lock_wait_until(retain_until)
+
+        # retention has expired but the legal hold still protects the version
+        e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key, VersionId=version_id)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403
+        assert error_code == 'AccessDenied'
+    finally:
+        client.put_object_legal_hold(Bucket=bucket_name, Key=key, VersionId=version_id, LegalHold={'Status':'OFF'})
+
+    response = client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_legal_hold_bypass_denied():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockLegalHoldStatus='ON')
+    version_id = response['VersionId']
+    try:
+        # BypassGovernanceRetention does not override a legal hold
+        e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key,
+                          VersionId=version_id, BypassGovernanceRetention=True)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403
+        assert error_code == 'AccessDenied'
+    finally:
+        client.put_object_legal_hold(Bucket=bucket_name, Key=key, VersionId=version_id, LegalHold={'Status':'OFF'})
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_delete_marker_preserves_locked_version():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                                 ObjectLockRetainUntilDate=_object_lock_retain_until(10))
+    version_id = response['VersionId']
+
+    # a delete without a version id succeeds and only adds a delete marker
+    response = client.delete_object(Bucket=bucket_name, Key=key)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+    assert response['DeleteMarker'] == True
+    marker_id = response['VersionId']
+
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key)
+    status = _get_status(e.response)
+    assert status == 404
+
+    response = client.list_object_versions(Bucket=bucket_name)
+    assert [v['VersionId'] for v in response['Versions']] == [version_id]
+    assert [m['VersionId'] for m in response['DeleteMarkers']] == [marker_id]
+
+    response = client.get_object(Bucket=bucket_name, Key=key, VersionId=version_id)
+    assert _get_body(response) == 'abc'
+
+    # removing the delete marker reinstates the locked version
+    client.delete_object(Bucket=bucket_name, Key=key, VersionId=marker_id)
+    response = client.get_object(Bucket=bucket_name, Key=key)
+    assert response['VersionId'] == version_id
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_disable_lock_rejected():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    e = assert_raises(ClientError, client.put_object_lock_configuration, Bucket=bucket_name,
+                      ObjectLockConfiguration={'ObjectLockEnabled':'Disabled'})
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'MalformedXML'
+    response = client.get_object_lock_configuration(Bucket=bucket_name)
+    assert response['ObjectLockConfiguration']['ObjectLockEnabled'] == 'Enabled'
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_copy_does_not_inherit_retention():
+    src_bucket = get_new_bucket_name()
+    dst_bucket = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=src_bucket, ObjectLockEnabledForBucket=True)
+    client.create_bucket(Bucket=dst_bucket, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    response = client.put_object(Bucket=src_bucket, Body='abc', Key=key, ObjectLockMode='GOVERNANCE',
+                                 ObjectLockRetainUntilDate=datetime.datetime(2030,1,1,tzinfo=pytz.UTC),
+                                 ObjectLockLegalHoldStatus='ON')
+    src_version_id = response['VersionId']
+
+    try:
+        client.copy_object(Bucket=dst_bucket, Key=key, CopySource={'Bucket': src_bucket, 'Key': key})
+        # retention and legal hold must be applied to the copy separately
+        response = client.head_object(Bucket=dst_bucket, Key=key)
+        assert 'ObjectLockMode' not in response
+        assert 'ObjectLockRetainUntilDate' not in response
+        assert response.get('ObjectLockLegalHoldStatus', 'OFF') == 'OFF'
+    finally:
+        # nuke_bucket() can't delete a version under legal hold
+        client.put_object_legal_hold(Bucket=src_bucket, Key=key, VersionId=src_version_id, LegalHold={'Status':'OFF'})
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_copy_into_default_retention_bucket():
+    src_bucket = get_new_bucket_name()
+    dst_bucket = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=src_bucket)
+    client.create_bucket(Bucket=dst_bucket, ObjectLockEnabledForBucket=True)
+    conf = {'ObjectLockEnabled':'Enabled',
+            'Rule': {
+                'DefaultRetention':{
+                    'Mode':'GOVERNANCE',
+                    'Days':1
+                }
+            }}
+    client.put_object_lock_configuration(Bucket=dst_bucket, ObjectLockConfiguration=conf)
+    key = 'file1'
+    client.put_object(Bucket=src_bucket, Body='abc', Key=key)
+    client.copy_object(Bucket=dst_bucket, Key=key, CopySource={'Bucket': src_bucket, 'Key': key})
+    # the copy gets the destination bucket's default retention
+    tolerance = datetime.timedelta(seconds=60)
+    _object_lock_check_default_retention(client, dst_bucket, key, 'GOVERNANCE',
+                                         datetime.timedelta(days=1) - tolerance,
+                                         datetime.timedelta(days=1) + tolerance)
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_multipart_with_compliance_retention():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    retain_until = _object_lock_retain_until(15).replace(microsecond=0)
+    response = client.create_multipart_upload(Bucket=bucket_name, Key=key, ObjectLockMode='COMPLIANCE',
+                                              ObjectLockRetainUntilDate=retain_until)
+    upload_id = response['UploadId']
+    response = client.upload_part(UploadId=upload_id, Bucket=bucket_name, Key=key, PartNumber=1, Body='abc')
+    parts = [{'ETag': response['ETag'].strip('"'), 'PartNumber': 1}]
+    response = client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id,
+                                                MultipartUpload={'Parts': parts})
+    version_id = response['VersionId']
+
+    response = client.head_object(Bucket=bucket_name, Key=key, VersionId=version_id)
+    assert response['ObjectLockMode'] == 'COMPLIANCE'
+    assert response['ObjectLockRetainUntilDate'] == retain_until
+
+    e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key,
+                      VersionId=version_id, BypassGovernanceRetention=True)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+@pytest.mark.object_lock
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_object_lock_bypass_denied_by_bucket_policy():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+    # short retention so cleanup can wait it out, since the policy also denies bypass to the cleanup
+    response = client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='GOVERNANCE',
+                                 ObjectLockRetainUntilDate=_object_lock_retain_until(10))
+    version_id = response['VersionId']
+
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:BypassGovernanceRetention", resource, effect="Deny")
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key=key,
+                      VersionId=version_id, BypassGovernanceRetention=True)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+    client.delete_bucket_policy(Bucket=bucket_name)
+
+def _object_lock_put_noncurrent_expiration(client, bucket_name, days=1):
+    lifecycle_config = {
+        'Rules': [
+            {
+                'NoncurrentVersionExpiration': {
+                    'NoncurrentDays': days,
+                },
+                'ID': 'noncurrent',
+                'Filter': {
+                    'Prefix': '',
+                },
+                'Status': 'Enabled',
+            },
+        ]
+    }
+    response = client.put_bucket_lifecycle_configuration(Bucket=bucket_name,
+                                                         LifecycleConfiguration=lifecycle_config)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+@pytest.mark.object_lock
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_expiration
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_lifecycle_noncurrent_expiration_skips_locked_version():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+
+    plain = client.put_object(Bucket=bucket_name, Body='v0', Key=key)['VersionId']
+    retained = client.put_object(Bucket=bucket_name, Body='v1', Key=key, ObjectLockMode='GOVERNANCE',
+                                 ObjectLockRetainUntilDate=datetime.datetime(2030,1,1,tzinfo=pytz.UTC))['VersionId']
+    held = client.put_object(Bucket=bucket_name, Body='v2', Key=key, ObjectLockLegalHoldStatus='ON')['VersionId']
+    current = client.put_object(Bucket=bucket_name, Body='v3', Key=key)['VersionId']
+
+    try:
+        _object_lock_put_noncurrent_expiration(client, bucket_name)
+
+        lc_interval = get_lc_debug_interval()
+        time.sleep(3*lc_interval)
+
+        response = client.list_object_versions(Bucket=bucket_name)
+        remaining = set(v['VersionId'] for v in response['Versions'])
+    finally:
+        client.put_object_legal_hold(Bucket=bucket_name, Key=key, VersionId=held, LegalHold={'Status':'OFF'})
+
+    # the unprotected noncurrent version expires, the retained and held versions do not
+    assert plain not in remaining
+    assert remaining == set([retained, held, current])
+
+@pytest.mark.object_lock
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_expiration
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_lifecycle_expiration_after_retention_lapses():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    key = 'file1'
+
+    lc_interval = get_lc_debug_interval()
+    retain_until = _object_lock_retain_until(2*lc_interval)
+    locked = client.put_object(Bucket=bucket_name, Body='v0', Key=key, ObjectLockMode='COMPLIANCE',
+                               ObjectLockRetainUntilDate=retain_until)['VersionId']
+    current = client.put_object(Bucket=bucket_name, Body='v1', Key=key)['VersionId']
+
+    _object_lock_put_noncurrent_expiration(client, bucket_name)
+
+    # lifecycle may not remove the version while it is retained
+    time.sleep(lc_interval)
+    response = client.list_object_versions(Bucket=bucket_name)
+    assert locked in [v['VersionId'] for v in response['Versions']]
+
+    # once the retention lapses, lifecycle expires it
+    _object_lock_wait_until(retain_until)
+    time.sleep(3*lc_interval)
+    response = client.list_object_versions(Bucket=bucket_name)
+    assert [v['VersionId'] for v in response['Versions']] == [current]
 
 @pytest.mark.fails_on_dbstore
 def test_copy_object_ifmatch_good():
@@ -16115,7 +16765,69 @@ def test_sse_kms_default_upload_1mb():
 def test_sse_kms_default_upload_8mb():
     _test_sse_kms_default_upload(8*1024*1024)
 
+@pytest.mark.encryption
+@pytest.mark.bucket_encryption
+@pytest.mark.fails_on_dbstore
+def test_sse_kms_default_copy():
+    kms_keyid = get_main_kms_keyid()
+    if kms_keyid is None:
+        pytest.skip('[s3 main] section missing kms_keyid')
+    src_bucket_name = get_new_bucket()
+    dest_bucket_name = get_new_bucket()
+    client = get_client()
+    _put_bucket_encryption_kms(client, dest_bucket_name)
 
+    data = 'A'*1000
+    client.put_object(Bucket=src_bucket_name, Key='testobj', Body=data)
+
+    copy_source = {'Bucket': src_bucket_name, 'Key': 'testobj'}
+    response = client.copy_object(Bucket=dest_bucket_name, CopySource=copy_source, Key='testobj')
+    assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption'] == 'aws:kms'
+    assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption-aws-kms-key-id'] == kms_keyid
+
+    response = client.get_object(Bucket=dest_bucket_name, Key='testobj')
+    assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption'] == 'aws:kms'
+    assert _get_body(response) == data
+
+@pytest.mark.encryption
+@pytest.mark.bucket_encryption
+@pytest.mark.sse_s3
+@pytest.mark.fails_on_dbstore
+def test_sse_s3_default_copy():
+    src_bucket_name = get_new_bucket()
+    dest_bucket_name = get_new_bucket()
+    client = get_client()
+    _put_bucket_encryption_s3(client, dest_bucket_name)
+
+    data = 'A'*1000
+    client.put_object(Bucket=src_bucket_name, Key='testobj', Body=data)
+
+    copy_source = {'Bucket': src_bucket_name, 'Key': 'testobj'}
+    response = client.copy_object(Bucket=dest_bucket_name, CopySource=copy_source, Key='testobj')
+    assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption'] == 'AES256'
+
+    response = client.get_object(Bucket=dest_bucket_name, Key='testobj')
+    assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption'] == 'AES256'
+    assert _get_body(response) == data
+
+@pytest.mark.encryption
+@pytest.mark.bucket_encryption
+@pytest.mark.fails_on_dbstore
+def test_object_copy_to_itself_bucket_encryption():
+    kms_keyid = get_main_kms_keyid()
+    if kms_keyid is None:
+        pytest.skip('[s3 main] section missing kms_keyid')
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_bucket_encryption_kms(client, bucket_name)
+    client.put_object(Bucket=bucket_name, Key='testobj', Body='A'*1000)
+
+    copy_source = {'Bucket': bucket_name, 'Key': 'testobj'}
+    e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name,
+                      CopySource=copy_source, Key='testobj')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidRequest'
 
 @pytest.mark.encryption
 @pytest.mark.bucket_encryption
@@ -19947,8 +20659,13 @@ def _bucket_logging_cleanup(cleanup_type, logging_type, single_prefix, concurren
     elif single_prefix and logging_type == 'Standard' and cleanup_type == 'disabling':
           # A single shared log record is committed but the PutLogging op is not logged
           assert len(keys) == 1
+    elif single_prefix and logging_type == 'Standard' and cleanup_type == 'deletion':
+          # the shared pending log object is committed by the first deletion, and the record of
+          # each DeleteBucket op is committed in its own log object
+          assert len(keys) == num_buckets + 1
     elif logging_type == 'Standard' and cleanup_type == 'deletion':
-          #the log object is rolled over in source_bucket_cleanup() and in the log_record for a DeleteBucket op
+          # the pending log object is committed in source_bucket_cleanup(), and the record of
+          # the DeleteBucket op is committed in its own log object
          assert len(keys) == 2*num_buckets
     else:
         assert len(keys) == num_buckets
@@ -20312,7 +21029,9 @@ def _bucket_logging_partial_cleanup(cleanup_type, logging_type, concurrency):
     elif cleanup_type == 'updating':
         assert len(keys) == num_buckets
     elif logging_type == 'Standard' and cleanup_type == 'deletion':
-        assert len(keys) >=  (2* (num_buckets - 1)) + 1 and len(keys) <= 2 * num_buckets
+        # the shared pending log object is committed by the first deletion, the record of each
+        # DeleteBucket op is committed in its own log object, and the last bucket's records are flushed
+        assert len(keys) == (num_buckets - 1) + 2
     else:
         assert len(keys) == 2
 
@@ -22211,7 +22930,7 @@ _copy_enc_dest_modes = {
     }
 }
 
-def _test_copy_enc(file_size, source_mode_key, dest_mode_key, source_sc=None, dest_sc=None):
+def _test_copy_enc(file_size, source_mode_key, dest_mode_key, source_sc=None, dest_sc=None, self_copy=False):
     source_args = _copy_enc_source_modes[source_mode_key]
     dest_args = _copy_enc_dest_modes[dest_mode_key]
 
@@ -22226,18 +22945,19 @@ def _test_copy_enc(file_size, source_mode_key, dest_mode_key, source_sc=None, de
     response = client.put_object(Bucket=bucket_name, Key='testobj', Body=data, **args)
     assert source_args.get('assert', lambda r: True)(response)
 
-    # copy the object to a new key, with destination encryption
-    dest_bucket_name = get_new_bucket()
+    # copy the object with destination encryption
+    dest_bucket_name = bucket_name if self_copy else get_new_bucket()
+    dest_key = 'testobj' if self_copy else 'testobj2'
     copy_args = {key: value() if callable(value) else value for key, value in dest_args.get('args', {}).items()}
     copy_args.update(source_args.get('source_copy_args', {}))
     if dest_sc:
         copy_args['StorageClass'] = dest_sc
-    response = client.copy_object(Bucket=dest_bucket_name, Key='testobj2', CopySource={'Bucket': bucket_name, 'Key': 'testobj'}, **copy_args)
+    response = client.copy_object(Bucket=dest_bucket_name, Key=dest_key, CopySource={'Bucket': bucket_name, 'Key': 'testobj'}, **copy_args)
     assert dest_args.get('assert', lambda r: True)(response)
 
     # verify the copy is encrypted
     get_args = dest_args.get('get_args', {})
-    response = client.get_object(Bucket=dest_bucket_name, Key='testobj2', **get_args)
+    response = client.get_object(Bucket=dest_bucket_name, Key=dest_key, **get_args)
     assert dest_args.get('assert', lambda r: True)(response)
     body = _get_body(response)
     assert body == data

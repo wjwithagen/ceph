@@ -4138,6 +4138,16 @@ int RGWCopyObj_ObjStore_S3::get_params(optional_yield y)
     }
   }
 
+  // a copy from another zone is written verbatim, so the default does not apply
+  if (source_zone.empty()) {
+    int ret = get_encryption_defaults(s);
+    if (ret < 0) {
+      ldpp_dout(this, 5)
+        << __func__ << "(): get_encryption_defaults() returned ret=" << ret << dendl;
+      return ret;
+    }
+  }
+
   if (source_zone.empty() &&
       (s->bucket->get_tenant() == s->src_tenant_name) &&
       (s->bucket->get_name() == s->src_bucket_name) &&
@@ -6658,7 +6668,10 @@ AWSGeneralAbstractor::get_auth_data(const req_state* const s) const
   AwsRoute route;
   std::tie(version, route) = discover_aws_flavour(s->info);
 
-  if (s->cct->_conf->rgw_s3_auth_disable_signature_url) {
+  /* x-amz-algorithm in the query means a presigned v4 url, even when signed in the header */
+  if (s->cct->_conf->rgw_s3_auth_disable_signature_url &&
+      (route == AwsRoute::QUERY_STRING ||
+       s->info.args.exists("x-amz-algorithm"))) {
     ldpp_dout(s, 10) << "Presigned URLs are disabled by admin" << dendl;
     throw -ERR_PRESIGNED_URL_DISABLED;
   }

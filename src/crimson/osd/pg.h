@@ -241,8 +241,13 @@ public:
     return false;
   }
 
-  bool is_local_store_full() const {
-    return shard_services.is_local_storage_full(get_store_index());
+  // nullopt when this PG's data lives on another reactor.
+  std::optional<bool> resident_store_full() const {
+    return shard_services.resident_storage_full(get_store_index());
+  }
+  // May submit to the reactor that owns the store.
+  seastar::future<bool> is_store_full() const {
+    return shard_services.is_storage_full(get_store_index());
   }
 
   epoch_t get_last_peering_reset_epoch() const final {
@@ -789,6 +794,10 @@ public:
     // not needed yet: replace with not a stub (needs to be wired up to monc)
     return OstreamTemp(CLOG_DEBUG, nullptr);
   }
+  OstreamTemp get_clog_warn() {
+    // not needed yet: replace with not a stub (needs to be wired up to monc)
+    return OstreamTemp(CLOG_WARN, nullptr);
+  }
   OstreamTemp get_clog_error() final {
     // not needed yet: replace with not a stub (needs to be wired up to monc)
     return OstreamTemp(CLOG_ERROR, nullptr);
@@ -800,6 +809,18 @@ public:
 
 
   // Utility
+  bool state_test(uint64_t m) const {
+    return peering_state.state_test(m);
+  }
+  void state_clear(uint64_t m) {
+    peering_state.state_clear(m);
+  }
+  void state_set(uint64_t m) {
+    peering_state.state_set(m);
+  }
+  bool is_clean() const {
+    return peering_state.is_clean();
+  }
   bool is_active() const {
     return peering_state.is_active();
   }
@@ -867,6 +888,7 @@ public:
     peering_state.update_peer_last_complete_ondisk(fromosd, lcod);
   }
 
+  unsigned get_scrub_priority();
   /// initialize created PG
   seastar::future<> init(
     int role,
@@ -1036,6 +1058,7 @@ private:
   interruptible_future<MURef<MOSDOpReply>> do_pg_ops(Ref<MOSDOp> m);
 
 public:
+  int do_scrub_ls(const MOSDOp *m, OSDOp *osd_op) const;
   using rep_op_fut_t = std::tuple<interruptible_future<>,
                                   interruptible_future<>>;
   interruptible_future<rep_op_fut_t>
@@ -1105,16 +1128,22 @@ public:
     const osd_reqid_t& reqid);
 
   // scrub state
-
   friend class ScrubScan;
   friend class ScrubFindRange;
   friend class ScrubReserveRange;
+  friend class ScrubSleep;
+  friend class ScrubDigestUpdate;
+  friend class ScrubSnapMapperRepair;
   friend class scrub::PGScrubber;
   template <typename T> friend class RemoteScrubEventBaseT;
 
   scrub::PGScrubber scrubber;
 
+  seastar::future<scrub::schedule_result_t> start_scrubbing(
+    const scrub::SchedEntry& candidate,
+    scrub::OSDRestrictions osd_restrictions);
   void scrub_requested(scrub_level_t scrub_level, scrub_type_t scrub_type) final;
+  void on_scrub_schedule_input_change();
 
   ObjectContextRegistry obc_registry;
   ObjectContextLoader obc_loader;
@@ -1165,6 +1194,9 @@ public:
   }
   PGRecovery* get_recovery_handler() final {
     return recovery_handler.get();
+  }
+  scrub::PGScrubber* get_scrubber() final {
+    return &scrubber;
   }
   PeeringState& get_peering_state() final {
     return peering_state;
@@ -1301,6 +1333,7 @@ private:
   // mon notifies in ShardServices. Gate them here so failures are logged and
   // PG::stop() waits for them to drain.
   crimson::common::Gated merge_notify_gate;
+  crimson::common::Gated pg_mapping_notify_gate;
 
   PGActivationBlocker wait_for_active_blocker;
   PglogBasedRecovery* pglog_based_recovery_op = nullptr;
@@ -1359,10 +1392,13 @@ private:
   const std::set<pg_shard_t> &get_actingset() const {
     return peering_state.get_actingset();
   }
-  void add_local_next_event(const pg_log_entry_t& e) override final {
+  void add_local_next_event(const pg_log_entry_t& e) override {
     peering_state.add_local_next_event(e);
   }
-  void op_applied(const eversion_t &applied_version) override final;
+  void op_applied(const eversion_t &applied_version) override;
+  void on_sub_write_applied(const eversion_t &at_version) override {
+    scrubber.on_log_update(at_version);
+  }
 
 private:
   friend class IOInterruptCondition;

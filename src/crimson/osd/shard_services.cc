@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <sys/resource.h>
+
 #include <boost/smart_ptr/make_local_shared.hpp>
 
 #include "crimson/osd/shard_services.h"
@@ -21,6 +23,7 @@
 #include "crimson/mon/MonClient.h"
 #include "crimson/net/Messenger.h"
 #include "crimson/net/Connection.h"
+#include "crimson/os/futurized_store.h"
 #include "crimson/osd/osdmap_service.h"
 #include "crimson/osd/osd_operations/pg_advance_map.h"
 #include "crimson/osd/pg.h"
@@ -130,8 +133,87 @@ void ShardServices::register_metrics()
         sm::description(
           "PG ops that needed a cross-shard hop to reach the pg's owning shard"),
         {label}),
+      sm::make_counter("op_executed", pg_op_shard_executed[i],
+        sm::description(
+          "PG ops run on this shard, i.e. counted on the pg's owning shard"),
+        {label}),
     });
   }
+
+  auto num_primary_pgs = [this] {
+    int64_t n = 0;
+    for (auto &[pgid, pg] : local_state.pg_map.get_pgs()) {
+      if (pg->is_primary()) {
+        ++n;
+      }
+    }
+    return n;
+  };
+  // getrusage() on a reactor thread splits its CPU time into user and
+  // kernel; seastar's cpu_used_time_ms only reports the sum.
+  auto thread_cpu_ms = [](bool sys) {
+    struct rusage ru;
+    if (::getrusage(RUSAGE_THREAD, &ru) != 0) {
+      return int64_t(0);
+    }
+    const auto &tv = sys ? ru.ru_stime : ru.ru_utime;
+    return int64_t(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+  };
+  metrics.add_group("osd_shard", {
+    sm::make_gauge("pgs", [num_primary_pgs] { return num_primary_pgs(); },
+      sm::description("PGs on this shard this OSD is primary for"),
+      {sm::label("role")("primary")}),
+    sm::make_gauge("pgs",
+      [this, num_primary_pgs] {
+        return int64_t(get_num_local_pgs()) - num_primary_pgs();
+      },
+      sm::description("PGs on this shard this OSD is not primary for"),
+      {sm::label("role")("non_primary")}),
+    sm::make_gauge("client_ops_in_flight", client_ops_in_flight,
+      sm::description("client ops being processed by PGs on this shard")),
+    sm::make_counter("cpu_user_ms", [thread_cpu_ms] { return thread_cpu_ms(false); },
+      sm::description("user CPU time of this reactor thread")),
+    sm::make_counter("cpu_sys_ms", [thread_cpu_ms] { return thread_cpu_ms(true); },
+      sm::description("kernel CPU time of this reactor thread")),
+  });
+}
+
+bool ShardServices::is_mapping_primary(spg_t pgid) const
+{
+  const auto &osdmap = local_state.get_osdmap();
+  if (!osdmap->have_pg_pool(pgid.pool())) {
+    return false;
+  }
+  std::vector<int> up;
+  int up_primary = -1;
+  osdmap->pg_to_up_acting_osds(pgid.pgid, &up, &up_primary, nullptr, nullptr);
+  if (up_primary != local_state.whoami) {
+    return false;
+  }
+  // for EC, the up primary OSD may also hold other (stray) shards of the pg
+  return pgid.shard == shard_id_t::NO_SHARD ||
+    (static_cast<size_t>(pgid.shard.id) < up.size() &&
+     up[pgid.shard.id] == local_state.whoami);
+}
+
+std::optional<bool>
+ShardServices::resident_storage_full(store_index_t store_index) const
+{
+  auto backend = get_store(store_index);
+  // Alien reactors (crimson shards > seastore shards) forward IO to
+  // backend.shard_id. Their own SeaStore shard is inactive.
+  if (!crimson::os::is_store_local(backend)) {
+    return std::nullopt;
+  }
+  return backend.f_store.get_sharded_store(backend.store_index).is_storage_full();
+}
+
+seastar::future<bool>
+ShardServices::is_storage_full(store_index_t store_index) const
+{
+  return crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::is_storage_full>(
+    get_store(store_index));
 }
 
 seastar::future<Ref<PG>> ShardServices::extract_pg(spg_t pgid) {
@@ -300,7 +382,11 @@ OSDSingletonState::OSDSingletonState(
     snap_reserver(
       &cct,
       &finisher,
-      crimson::common::local_conf()->osd_max_trimming_pgs)
+      crimson::common::local_conf()->osd_max_trimming_pgs),
+    scrub_reserver(
+      &cct,
+      &finisher,
+      crimson::common::local_conf()->osd_max_scrubs)
 {
   crimson::common::local_conf().add_observer(this);
   osdmaps[0] = boost::make_local_shared<OSDMap>();
@@ -763,7 +849,8 @@ std::vector<std::string> OSDSingletonState::get_tracked_keys() const noexcept
   return {
     "osd_max_backfills"s,
     "osd_min_recovery_priority"s,
-    "osd_max_trimming_pgs"s
+    "osd_max_trimming_pgs"s,
+    "osd_max_scrubs"s
   };
 }
 
@@ -781,6 +868,9 @@ void OSDSingletonState::handle_conf_change(
   }
   if (changed.count("osd_max_trimming_pgs")) {
     snap_reserver.set_max(conf->osd_max_trimming_pgs);
+  }
+  if (changed.count("osd_max_scrubs")) {
+    scrub_reserver.set_max(conf->osd_max_scrubs);
   }
 }
 
@@ -982,6 +1072,19 @@ void OSDSingletonState::trim_maps(ceph::os::Transaction& t,
   // we should not trim past osdmaps.cached_key_lower_bound()
   // as there may still be PGs with those map epochs recorded.
   ceph_assert(min <= osdmaps.cached_key_lower_bound());
+}
+
+seastar::future<> ShardServices::prepare_scrub()
+{
+  LOG_PREFIX(ShardServices::prepare_scrub);
+  DEBUG("scrub timer is expired. Checking if we can start scrub...");
+  if (!local_state.osd_state.is_active()) {
+    DEBUG("shard not active, skipping scrub preparation");
+    co_return;
+  }
+  auto active = co_await is_recovery_active();
+  DEBUG("is recovery active? {}", active);
+  co_return co_await scrub_scheduler.initiate_scrub(active);
 }
 
 seastar::future<Ref<PG>> ShardServices::make_pg(

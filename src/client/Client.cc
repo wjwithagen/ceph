@@ -409,6 +409,7 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
     remount_finisher(m->cct),
     async_ino_releasor(m->cct),
     objecter_finisher(m->cct),
+    nonblocking_read_finisher(m->cct, "Client::nonblocking_read", "fn_client_nbrd"),
     m_command_hook(this),
     fscid(0),
     subvolume_tracker{std::make_unique<SubvolumeMetricTracker>(cct, whoami)}
@@ -661,6 +662,7 @@ void Client::_pre_init()
   timer.init();
 
   objecter_finisher.start();
+  nonblocking_read_finisher.start();
   filer.reset(new Filer(objecter, &objecter_finisher));
 #if defined(__linux__)
   fscrypt.reset(new FSCrypt(cct));
@@ -916,6 +918,9 @@ void Client::shutdown()
   objecter_finisher.wait_for_empty();
   objecter_finisher.stop();
 
+  nonblocking_read_finisher.wait_for_empty();
+  nonblocking_read_finisher.stop();
+
   if (logger) {
     cct->get_perfcounters_collection()->remove(logger.get());
     logger.reset();
@@ -990,7 +995,6 @@ void Client::trim_cache(bool trim_kernel_dcache)
 {
   uint64_t max = cct->_conf->client_cache_size;
   ldout(cct, 20) << "trim_cache size " << lru.lru_get_size() << " max " << max << dendl;
-  assert_lru_num_pinned_sane("trim_cache start");
   unsigned last = 0;
   while (lru.lru_get_size() != last) {
     last = lru.lru_get_size();
@@ -1002,12 +1006,8 @@ void Client::trim_cache(bool trim_kernel_dcache)
     if (!dn)
       break;  // done
 
-    assert_lru_num_pinned_sane("trim_cache before evict", dn);
-
     trim_dentry(dn);
   }
-
-  assert_lru_num_pinned_sane("trim_cache end");
 
   if (trim_kernel_dcache && lru.lru_get_size() > max)
     _invalidate_kernel_dcache();
@@ -1042,8 +1042,6 @@ void Client::trim_cache_for_reconnect(MetaSession *s)
   for(list<Dentry*>::iterator p = skipped.begin(); p != skipped.end(); ++p)
     lru.lru_insert_mid(*p);
 
-  assert_lru_num_pinned_sane("trim_cache_for_reconnect end");
-
   ldout(cct, 20) << __func__ << " mds." << mds
 		 << " trimmed " << trimmed << " dentries" << dendl;
 
@@ -1053,12 +1051,6 @@ void Client::trim_cache_for_reconnect(MetaSession *s)
 
 void Client::trim_dentry(Dentry *dn)
 {
-  // dn come straight out of lru.lru_get_next_expire() in trim_cache(), it
-  // should still be attached to its dir. we touch dn->dir right below
-  // (before unlink() get a chance to check it itself), so better we assert
-  // it here too, otherwise we would just segfault on the dereference with
-  // no clue at all. See https://tracker.ceph.com/issues/77947.
-  ceph_assert(dn->dir);
   ldout(cct, 15) << "trim_dentry unlinking dn " << dn->name 
 		 << " in dir "
 		 << std::hex << dn->dir->parent_inode->ino << std::dec
@@ -2817,6 +2809,7 @@ void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
   else
     s->state = MetaSession::STATE_CLOSED;
   s->con->mark_down();
+  s->deferred_msgs.clear();
   signal_context_list(s->waiting_for_open);
   mount_cond.notify_all();
   remove_session_caps(s, err);
@@ -2830,6 +2823,50 @@ static void reinit_mds_features(MetaSession *session,
 				const MConstRef<MClientSession>& m) {
   session->mds_features = std::move(m->supported_features);
   session->mds_metric_flags = std::move(m->metric_spec.metric_flags);
+}
+
+bool Client::maybe_defer_mds_msg(MetaSession *session, const MessageConstRef& m)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  /*
+   * The MDS may push messages on a session that it considers open before
+   * the client has received the session OPEN reply, e.g., when the session
+   * was opened on the MDS by an earlier attempt and the connection was then
+   * reset. The MDS features are only known once the reply arrives, and
+   * without them some of these messages (snap traces) cannot be decoded.
+   * Hold them back, in order, until the session is open.
+   */
+  if (session->state != MetaSession::STATE_OPENING) {
+    return false;
+  }
+
+  ldout(cct, 5) << __func__ << " mds." << session->mds_num << " session is "
+		<< session->get_state_name() << ", deferring " << *m << dendl;
+  session->deferred_msgs.push_back(m);
+  return true;
+}
+
+void Client::replay_deferred_mds_msgs(MetaSession *session)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  ceph_assert(session->state == MetaSession::STATE_OPEN);
+
+  auto msgs = std::move(session->deferred_msgs);
+  session->deferred_msgs.clear();
+  for (auto& m : msgs) {
+    ldout(cct, 5) << __func__ << " mds." << session->mds_num << " " << *m << dendl;
+    switch (m->get_type()) {
+    case CEPH_MSG_CLIENT_SNAP:
+      _handle_snap(session, ref_cast<MClientSnap>(m));
+      break;
+    case CEPH_MSG_CLIENT_CAPS:
+      _handle_caps(session, ref_cast<MClientCaps>(m));
+      break;
+    default:
+      ceph_abort_msg("unexpected deferred mds message");
+    }
+  }
 }
 
 void Client::handle_client_session(const MConstRef<MClientSession>& m)
@@ -2863,14 +2900,21 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
        * The connection maybe broken and the session in client side
        * has been reinitialized, need to update the seq anyway.
        */
-      if (!session->seq && m->get_seq())
-        session->seq = m->get_seq();
+      bool reset_seq = !session->seq && m->get_seq();
 
       reinit_mds_features(session.get(), m);
       cap_auths = std::move(m->cap_auths);
 
       renew_caps(session.get());
       session->state = MetaSession::STATE_OPEN;
+
+      // Process the pushes that arrived before this reply now that the
+      // MDS features are known, ahead of anything waiting for the open.
+      replay_deferred_mds_msgs(session.get());
+      // The push seq in the reply already accounts for the replayed pushes.
+      if (reset_seq)
+        session->seq = m->get_seq();
+
       if (is_unmounting())
 	mount_cond.notify_all();
       else
@@ -3962,24 +4006,8 @@ void Client::close_dir(Dir *dir)
   ceph_assert(dir->is_empty());
   ceph_assert(in->dir == dir);
   ceph_assert(in->dentries.size() < 2);     // dirs can't be hard-linked
-  if (!in->dentries.empty()) {
-    Dentry *pdn = in->get_first_parent();
-    // this will remove the "dir -> dn" pin from parent dentry. if that
-    // make its ref go down to 1, it become lru-unpinned and can be
-    // evicted on next trim_cache() run (may even happen inside same
-    // call, from _try_to_trim_inode() or from tick thread). we add log
-    // here so if "num_pinned" go wrong in some future crash dump, we
-    // have at least a clue what caused it.
-    // See: https://tracker.ceph.com/issues/74625,
-    // https://tracker.ceph.com/issues/77947
-    ldout(cct, 15) << __func__ << " dropping dir pin on parent dn " << pdn->name
-		   << " (dn " << pdn << ") ref " << pdn->ref << " -> " << (pdn->ref - 1)
-		   << dendl;
-    pdn->put();   // unpin dentry, note: pdn could be freed by put() already,
-                  // do not touch it below this line.
-
-    assert_lru_num_pinned_sane("close_dir after parent unpin");
-  }
+  if (!in->dentries.empty())
+    in->get_first_parent()->put();   // unpin dentry
   
   delete in->dir;
   in->dir = 0;
@@ -4044,13 +4072,6 @@ void Client::unlink(Dentry *dn, bool keepdir, bool keepdentry)
   // See: https://tracker.ceph.com/issues/74625
   DentryRef dnref(dn);
 
-  // dn must be still linked into its dir at this point. this was a concern
-  // that came up during review of the DentryRef fix - in theory somebody
-  // could call us with a dn that close_dir()/detach() already unlinked.
-  // better to assert here than dereference a null dn->dir few lines below.
-  // See https://tracker.ceph.com/issues/77947.
-  ceph_assert(dn->dir);
-
   ldout(cct, 15) << "unlink dir " << dn->dir->parent_inode << " '" << dn->name << "' dn " << dn
 		 << " inode " << dn->inode << dendl;
 
@@ -4070,9 +4091,8 @@ void Client::unlink(Dentry *dn, bool keepdir, bool keepdentry)
     // unlink from dir
     Dir *dir = dn->dir;
     dn->detach();
-    ceph_assert(dn->dir == nullptr);   // detach() must clear it
 
-    assert_lru_num_pinned_sane("unlink before lru_remove", dn);
+    // delete den
     lru.lru_remove(dn);
     dn->put();
 
@@ -5828,8 +5848,18 @@ void Client::handle_snap(const MConstRef<MClientSnap>& m)
   if (!session) {
     return;
   }
+  if (maybe_defer_mds_msg(session.get(), m)) {
+    return;
+  }
 
-  got_mds_push(session.get());
+  _handle_snap(session.get(), m);
+}
+
+void Client::_handle_snap(MetaSession *session, const MConstRef<MClientSnap>& m)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  got_mds_push(session);
 
   map<Inode*, SnapContext> to_move;
   SnapRealm *realm = 0;
@@ -5837,7 +5867,7 @@ void Client::handle_snap(const MConstRef<MClientSnap>& m)
   if (m->head.op == CEPH_SNAP_OP_SPLIT) {
     ceph_assert(m->head.split);
     auto p = m->bl.cbegin();
-    auto [info, _] = get_snap_realm_info(session.get(), p);
+    auto [info, _] = get_snap_realm_info(session, p);
     ceph_assert(info.ino() == m->head.split);
     
     // flush, then move, ino's.
@@ -5875,7 +5905,7 @@ void Client::handle_snap(const MConstRef<MClientSnap>& m)
     }
   }
 
-  update_snap_trace(session.get(), m->bl, NULL, m->head.op != CEPH_SNAP_OP_DESTROY);
+  update_snap_trace(session, m->bl, NULL, m->head.op != CEPH_SNAP_OP_DESTROY);
 
   if (realm) {
     for (auto p = to_move.begin(); p != to_move.end(); ++p) {
@@ -5940,6 +5970,18 @@ void Client::handle_caps(const MConstRef<MClientCaps>& m)
   if (!session) {
     return;
   }
+  if (maybe_defer_mds_msg(session.get(), m)) {
+    return;
+  }
+
+  _handle_caps(session.get(), m);
+}
+
+void Client::_handle_caps(MetaSession *session, const MConstRef<MClientCaps>& m)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  mds_rank_t mds = session->mds_num;
 
   if (m->osd_epoch_barrier && !objecter->have_map(m->osd_epoch_barrier)) {
     // Pause RADOS operations until we see the required epoch
@@ -5951,7 +5993,7 @@ void Client::handle_caps(const MConstRef<MClientCaps>& m)
     set_cap_epoch_barrier(m->osd_epoch_barrier);
   }
 
-  got_mds_push(session.get());
+  got_mds_push(session);
 
   // check whether the current inode is under subvolume for metrics collection
   if (m->subvolume_id > 0) {
@@ -6006,20 +6048,20 @@ void Client::handle_caps(const MConstRef<MClientCaps>& m)
   }
 
   switch (m->get_op()) {
-    case CEPH_CAP_OP_EXPORT: return handle_cap_export(session.get(), in, m);
-    case CEPH_CAP_OP_FLUSHSNAP_ACK: return handle_cap_flushsnap_ack(session.get(), in, m);
-    case CEPH_CAP_OP_IMPORT: /* no return */ handle_cap_import(session.get(), in, m);
+    case CEPH_CAP_OP_EXPORT: return handle_cap_export(session, in, m);
+    case CEPH_CAP_OP_FLUSHSNAP_ACK: return handle_cap_flushsnap_ack(session, in, m);
+    case CEPH_CAP_OP_IMPORT: /* no return */ handle_cap_import(session, in, m);
   }
 
   if (auto it = in->caps.find(mds); it != in->caps.end()) {
     Cap &cap = in->caps.at(mds);
 
     switch (m->get_op()) {
-      case CEPH_CAP_OP_TRUNC: return handle_cap_trunc(session.get(), in, m);
+      case CEPH_CAP_OP_TRUNC: return handle_cap_trunc(session, in, m);
       case CEPH_CAP_OP_IMPORT:
       case CEPH_CAP_OP_REVOKE:
-      case CEPH_CAP_OP_GRANT: return handle_cap_grant(session.get(), in, &cap, m);
-      case CEPH_CAP_OP_FLUSH_ACK: return handle_cap_flush_ack(session.get(), in, &cap, m);
+      case CEPH_CAP_OP_GRANT: return handle_cap_grant(session, in, &cap, m);
+      case CEPH_CAP_OP_FLUSH_ACK: return handle_cap_flush_ack(session, in, &cap, m);
     }
   } else {
     ldout(cct, 5) << __func__ << " don't have " << *in << " cap on mds." << mds << dendl;
@@ -8225,7 +8267,11 @@ int Client::walk(std::string_view path, walk_dentry_result* wdr, const UserPerm&
   ldout(cct, 10) << __func__ << ": " << path << dendl;
 
   std::scoped_lock lock(client_lock);
-  return path_walk(cwd, path, wdr, perms, {.followsym = followsym});
+  int r = path_walk(cwd, path, wdr, perms, {.followsym = followsym});
+  // Callers cannot take client_lock, so drop the dentry pin here rather
+  // than handing it to them.
+  wdr->dn.reset();
+  return r;
 }
 
 int Client::path_walk(InodeRef dirinode, const filepath& origpath, InodeRef *end, const UserPerm& perms, const PathWalk_ExtraOptions& extra_options)
@@ -8480,7 +8526,7 @@ int Client::do_mkdirat(int dirfd, const char *relpath, mode_t mode, const UserPe
   }
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(dirinode, path, &wdr, perm, {.require_target = false}); rc < 0) {
+  if (int rc = path_walk(dirinode, path, &wdr, perm, {.followsym = false, .require_target = false}); rc < 0) {
     return rc;
   }
 
@@ -11836,8 +11882,37 @@ void Client::C_Read_Sync_NonBlocking::start()
 }
 void Client::C_Read_Sync_NonBlocking::retry()
 {
+  // finish() may have to ask the MDS for the file size (a short read
+  // without the Fs cap) and wait for the reply. It must not wait in the
+  // Objecter's dispatch, on a messenger worker thread: that thread may be
+  // the one that has to read the reply. Nor on objecter_finisher, which
+  // completes the writes whose cap references the MDS may be waiting for
+  // before it answers.
+  //
+  // The Fr reference is put as soon as the OSD has replied, before the
+  // completion is queued: a completion waiting for the MDS on the finisher
+  // must not keep the reads queued behind it from giving back the
+  // references the MDS is waiting for (it may have to revoke Fr from this
+  // client before it can answer). Nothing in the dispatch blocks:
+  // client_lock is not held across a wait for the MDS.
   filer->read_trunc(in->ino, &in->layout, in->snapid, pos, left, &tbl, 0,
-                    in->truncate_size, in->truncate_seq, this);
+                    in->truncate_size, in->truncate_seq,
+                    new LambdaContext([this](int r) {
+                      if (have_caps) {
+                        std::scoped_lock l(clnt->client_lock);
+                        clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
+                      }
+                      // Only a short read (or ENOENT) can get to the getattr
+                      // in finish(): anything else completes here, and does
+                      // not wait behind a completion that waits for the MDS.
+                      if ((r >= 0 && tbl.length() >= (unsigned)wanted) ||
+                          (r < 0 && r != -ENOENT)) {
+                        complete(r);
+                        return;
+                      }
+                      clnt->nonblocking_read_finisher.queue(
+                        new LambdaContext([this](int r) { complete(r); }), r);
+                    }));
 }
 
 /**
@@ -11893,19 +11968,25 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
 
     // reverify size
     {
+      // As in the blocking path (_read), the Fr reference is not held
+      // while waiting for the MDS (retry() put it when the OSD replied).
       r = clnt->_getattr(in, CEPH_STAT_CAP_SIZE, f->actor_perms);
       if (r < 0)
         goto error;
     }
 
-    // eof?  short read.
-    if ((uint64_t)pos >= effective_size)
-      goto success;
+    // The size may have grown: read on, as _read() does.  Only while Fr
+    // is still issued: getting it back through get_caps() may wait.
+    if ((uint64_t)pos < in->effective_size() && have_caps &&
+        in->caps_issued_mask(CEPH_CAP_FILE_RD)) {
+      in->get_cap_ref(CEPH_CAP_FILE_RD);  // put by retry() on the OSD reply
+      wanted = left;
+      retry();
+      clnt->client_lock.unlock();
+      return;
+    }
 
-    wanted = left;
-    retry();
-    clnt->client_lock.unlock();
-    return;
+    // eof, or Fr was revoked meanwhile: a short read.
   }
 
 success:
@@ -11942,6 +12023,10 @@ success:
   }
 error:
 
+  // onfinish puts the Fr reference it was created with, before client_lock
+  // is released: give it one to put.
+  if (have_caps)
+    in->get_cap_ref(CEPH_CAP_FILE_RD);
   onfinish->complete(r);
   fini = true;
 
@@ -14703,7 +14788,7 @@ int Client::mksnap(const char *relpath, const char *name, const UserPerm& perm,
       return -EPERM;
   }
   auto snapdir = open_snapdir(wdr.target);
-  if (int rc = path_walk(std::move(snapdir), filepath(name), &wdr, perm, {.require_target = false}); rc < 0) {
+  if (int rc = path_walk(std::move(snapdir), filepath(name), &wdr, perm, {.followsym = false, .require_target = false}); rc < 0) {
     return rc;
   }
   return _mkdir(wdr, mode, perm, nullptr, metadata);
@@ -16436,7 +16521,7 @@ int Client::_mknod(Inode *dir, const char *name, mode_t mode, dev_t rdev,
 		<< ", gid " << perms.gid() << ")" << dendl;
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.require_target = false}); rc < 0) {
+  if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.followsym = false, .require_target = false}); rc < 0) {
     return rc;
   } else if (rc == 0 && wdr.target) {
     return -EEXIST;
@@ -16764,7 +16849,7 @@ int Client::ll_mkdir(Inode *parent, const char *name, mode_t mode,
   std::scoped_lock lock(client_lock);
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(parent, filepath(name), &wdr, perm, {.require_target = false}); rc < 0) {
+  if (int rc = path_walk(parent, filepath(name), &wdr, perm, {.followsym = false, .require_target = false}); rc < 0) {
     return rc;
   }
 
@@ -16800,7 +16885,7 @@ int Client::ll_mkdirx(Inode *parent, const char *name, mode_t mode, Inode **out,
   std::scoped_lock lock(client_lock);
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(parent, filepath(name), &wdr, perms, {.require_target = false}); rc < 0) {
+  if (int rc = path_walk(parent, filepath(name), &wdr, perms, {.followsym = false, .require_target = false}); rc < 0) {
     return rc;
   }
 
@@ -16829,7 +16914,7 @@ int Client::_symlink(Inode *dir, const char *name, const char *target,
 		<< dendl;
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.require_target = false}); rc < 0) {
+  if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.followsym = false, .require_target = false}); rc < 0) {
     return rc;
   } else if (rc == 0 && wdr.target) {
     return -EEXIST;
@@ -17272,7 +17357,7 @@ int Client::_link(Inode *diri_from, const char* path_from, Inode* diri_to, const
   }
 
   walk_dentry_result wdr_to;
-  if (int rc = path_walk(diri_to, filepath(path_to), &wdr_to, perm, {}); rc == 0) {
+  if (int rc = path_walk(diri_to, filepath(path_to), &wdr_to, perm, {.followsym = false}); rc == 0) {
     return -EEXIST;
   } else if (rc != -ENOENT) {
     return rc;
@@ -19752,22 +19837,30 @@ SubvolumeMetricTracker::aggregate(bool clean) {
 int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mode_t mode) {
   ldout(cct, 10) << "fcopyfile spath=" << spath << " dpath=" << dpath << " mode=" << mode << dendl;
 
-  walk_dentry_result wdrsrc;
+  // The walk result pins the source dentry, and dropping that pin
+  // updates the dentry LRU, which requires client_lock. Copy what we
+  // need and let the walk result go out of scope under the lock
+  // (thereby the dentry put()).
+  mode_t src_mode;
+  size_t size;
+  std::string alt_name;
+  FSCrypt_Options foptions;
   {
     std::scoped_lock lock(client_lock);
+    walk_dentry_result wdrsrc;
     if (int rc = path_walk(cwd, spath, &wdrsrc, perms, {.followsym = false}); rc < 0) {
       return rc;
     }
+
+    auto& srcin = wdrsrc.target;
+    src_mode = srcin->mode;
+    size = srcin->size;
+    alt_name = wdrsrc.alternate_name;
+    foptions.fscrypt_auth = srcin->fscrypt_auth;
+    foptions.fscrypt_file = srcin->fscrypt_file;
   }
 
-  auto& srcin = wdrsrc.target;
-  std::string alt_name = wdrsrc.alternate_name;
-
-  FSCrypt_Options foptions;
-  foptions.fscrypt_auth = srcin->fscrypt_auth;
-  foptions.fscrypt_file = srcin->fscrypt_file;
-
-  if (srcin->is_symlink()){
+  if (S_ISLNK(src_mode)) {
     char linkpath[4096];
 
     int link_size = readlink(spath, linkpath, 4096, perms);
@@ -19778,15 +19871,14 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
       ldout(cct, 10) << "fcopyfile could not create symlink=" << dpath << " r=" << r << dendl;
       return r;
     }
-  } else if(srcin->is_dir()) {
+  } else if (S_ISDIR(src_mode)) {
     int r = do_mkdirat(CEPHFS_AT_FDCWD, dpath, mode, perms, alt_name, foptions);
     if (r < 0) {
       ldout(cct, 10) << "fcopyfile could not create dest dir=" << dpath << " r=" << r << dendl;
       return r;
     }
-  } else if(srcin->is_file()) {
+  } else if (S_ISREG(src_mode)) {
     int r = 0;
-    size_t size = srcin->size;
 
     int dest = do_openat(CEPHFS_AT_FDCWD, dpath, O_CREAT | O_TRUNC | O_WRONLY, perms, mode, 0,0,0, NULL, alt_name, foptions);
     if (dest < 0) {

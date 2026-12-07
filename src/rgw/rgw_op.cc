@@ -3812,11 +3812,11 @@ static int check_owner_max_buckets(const DoutPrefixProvider* dpp,
     remaining = s->user->get_max_buckets();
   }
 
-  if (remaining < 0) {
-    return -EPERM;
-  }
-  if (!remaining) { // unlimited
+  if (remaining < 0) { // unlimited
     return 0;
+  }
+  if (!remaining) {
+    return -EPERM;
   }
 
   const uint64_t chunk_size = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
@@ -6304,6 +6304,55 @@ static bool copy_dest_requests_encryption(req_state* s)
   return false;
 }
 
+/*
+ * A copy onto itself is legal when it changes the object's encryption. CBC
+ * and GCM are different schemes, so a CBC object copied under GCM changes.
+ * A copy that would store the object unencrypted does not count.
+ */
+static bool copy_changes_encryption(req_state* s)
+{
+  const auto& req = s->info.crypt_attribute_map;
+  auto get = [&req] (const char* name) {
+    auto i = req.find(name);
+    return i == req.end() ? std::string{} : i->second;
+  };
+  const std::string cipher =
+      s->cct->_conf->rgw_crypt_sse_algorithm == "aes-256-gcm" ? "-GCM" : "";
+  const auto sse = get("x-amz-server-side-encryption");
+
+  std::string mode;
+  const char* key_attr = nullptr;
+  std::string key;
+  if (!get("x-amz-server-side-encryption-customer-algorithm").empty()) {
+    mode = "SSE-C-AES256" + cipher;
+    key_attr = RGW_ATTR_CRYPT_KEYMD5;
+    key = get("x-amz-server-side-encryption-customer-key-md5");
+  } else if (sse == "aws:kms") {
+    mode = "SSE-KMS" + cipher;
+    key_attr = RGW_ATTR_CRYPT_KEYID;
+    key = get("x-amz-server-side-encryption-aws-kms-key-id");
+  } else if (!sse.empty()) {
+    mode = "AES256" + cipher;
+  } else if (!s->cct->_conf->rgw_crypt_default_encryption_key.empty()) {
+    mode = "RGW-AUTO" + cipher;
+  } else {
+    return false;
+  }
+
+  const auto& attrs = s->src_object->get_attrs();
+  if (mode != get_str_attribute(attrs, RGW_ATTR_CRYPT_MODE)) {
+    return true;
+  }
+  if (!key_attr) {
+    return false;
+  }
+  std::string stored = get_str_attribute(attrs, key_attr);
+  if (strcmp(key_attr, RGW_ATTR_CRYPT_KEYMD5) == 0) {
+    stored = rgw::to_base64(stored);
+  }
+  return key != stored;
+}
+
 class RGWCopyObjDPF : public RGWRecompressDPF {
   req_state* s;
   std::string normalized_dest_compression;
@@ -6382,12 +6431,13 @@ public:
       crypt_http_responses(crypt_http_responses_)
   {}
 
-  bool need_copy_data() override {
-    // source is encrypted
-    if (src_attrs.count(RGW_ATTR_CRYPT_MODE)) return true;
+  bool need_crypt() override {
+    // source is encrypted, or the destination requests encryption
+    return src_attrs.count(RGW_ATTR_CRYPT_MODE) || dest_requests_encryption();
+  }
 
-    // destination encryption requires slow path
-    if (dest_requests_encryption()) return true;
+  bool need_copy_data() override {
+    if (need_crypt()) return true;
 
     // compression change: preserve fast path for same-codec copies
     bool src_compressed = false;
@@ -6487,13 +6537,15 @@ int RGWCopyObj::verify_permission(optional_yield y)
 {
   RGWAccessControlPolicy src_acl;
   boost::optional<Policy> src_policy;
+  rgw_placement_rule src_placement;
+
+  // add server-side encryption headers
+  rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
 
   /* get buckets info (source and dest) */
   if (s->local_source &&  source_zone.empty()) {
     s->src_object->set_atomic(true);
     s->src_object->set_prefetch_data();
-
-    rgw_placement_rule src_placement;
 
     /* check source object permissions */
     op_ret = read_obj_policy(this, driver, s, src_bucket->get_info(),
@@ -6501,16 +6553,6 @@ int RGWCopyObj::verify_permission(optional_yield y)
 			     src_policy, src_bucket.get(), s->src_object.get(), y);
     if (op_ret < 0) {
       return op_ret;
-    }
-
-    /* follow up on previous checks that required reading source object head */
-    if (need_to_check_storage_class) {
-      src_placement.inherit_from(src_bucket->get_placement_rule());
-
-      op_ret  = check_storage_class(src_placement);
-      if (op_ret < 0) {
-        return op_ret;
-      }
     }
 
     RGWAccessControlPolicy src_bucket_acl;
@@ -6607,6 +6649,17 @@ int RGWCopyObj::verify_permission(optional_yield y)
       !verify_bucket_permission(this, s, ARN(s->object->get_obj()),
                                 rgw::IAM::s3PutObjectTagging)) {
     return -EACCES;
+  }
+
+  /* follow up on previous checks that required reading source object head */
+  if (need_to_check_storage_class && s->local_source &&
+      !copy_changes_encryption(s)) {
+    src_placement.inherit_from(src_bucket->get_placement_rule());
+
+    op_ret  = check_storage_class(src_placement);
+    if (op_ret < 0) {
+      return op_ret;
+    }
   }
 
   op_ret = init_dest_policy();
@@ -7468,6 +7521,7 @@ void RGWOptionsCORS::execute(optional_yield y)
   read_global_cors();
   if (!cors_exist) {
       ldpp_dout(this, 2) << "No CORS configuration set yet for this bucket nor globally" << dendl;
+      op_ret = -ENOENT;
       return;
   }
 
@@ -7481,11 +7535,6 @@ void RGWOptionsCORS::execute(optional_yield y)
   if (!req_meth) {
     ldpp_dout(this, 0) << "Missing mandatory Access-control-request-method header" << dendl;
     op_ret = -EINVAL;
-    return;
-  }
-  if (!cors_exist) {
-    ldpp_dout(this, 2) << "No CORS configuration set yet for this bucket" << dendl;
-    op_ret = -ENOENT;
     return;
   }
   req_hdrs = s->info.env->get("HTTP_ACCESS_CONTROL_REQUEST_HEADERS");
